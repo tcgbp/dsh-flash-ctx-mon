@@ -278,3 +278,33 @@ paused/stopped 一律禁用 → 一旦暂停无路可回。
 |------|---------|---------|
 | 首次实现 `_isTriggerMutation` 顺带检测 `m.target` → chip 增删（target 为 trigger host）会误判为重建，虽收敛但多一帧浪费 | 1 | 修订为只检查 `addedNodes`/`removedNodes` 是否含 trigger 根（位置重建 remove+add 必命中），忽略内部 chip 变化 |
 | `requestAnimationFrame(_syncTriggerRepaint)` 无 guard，non-browser/受限 webview 下若 undefined 会卡住 pending 标志 | 1 | 加 `typeof requestAnimationFrame === 'function'` guard，与项目 typeof+try/catch 风格一致 |
+
+---
+
+## 后续任务：「本轮对话判定」弹窗仅当自动继续计数被重置时展示（2026-11-20，已完成）
+
+**用户反馈**："本轮对话判定 弹窗信息 只有当自动继续计数被判定需要重置时才展示"。
+
+**释义（选定）**：「计数被判定需要重置」＝本回合结束逻辑真正终态改动连续计数 —— (a) 可重试结束从 idle 全新再武装（预算重新播种），或 (b) 正常收尾把整轮运行 stand down（归零）；问答式收尾/运行中途继续/预算暂停/回放均不触碰计数器 → 抑制弹窗。
+
+### 阶段 A：现状确认
+- [x] `_handleTurnEnd` 为语句式（无返回），调用方无条件 `_classifyTurnEnd` 并排队 `_turnVerdictPending` → 每个 live turn 都 toast，未按计数是否重置区分。
+- [x] 确认 `_classifyTurnEnd` 返回值、发射器 once-only/replay-silent/冷却语义为既定契约，不应改动。
+
+### 阶段 B：实现（src 与 lib 双写）
+- [x] `src-client/factory-body.js` `_handleTurnEnd` 重写为返回 boolean `reset`：可重试分支 `!beforeArmed` 全新播种 → `reset=true` 并照旧落入共享门控（mustWaitForAnswer 只跳过发射、reset 搭便车，不强制 `_scheduleAutoContinueEmit`）；正常收尾仅当 `prearmed && armed && !paused` 才 `_disarmAutoContinue('settled', true)` 静默并 `return true`，守卫从未武装则 `_publishAutoContinueView(); return false`；问答/预算/异常 → `return false`。
+- [x] 调用方 verdict writer：`var verdictReset = _handleTurnEnd(reason); if (verdictReset) { <classify + _turnVerdictPending 构建> }`，发射器内部未动。
+
+### 阶段 C：验证
+- [x] `npm run build`（tsc + build-client）exit 0，lib/client.js 含 `verdictReset` 门控（L1489/L1788）。
+- [x] `npm test`（vitest run）**98/98**。
+- [x] `node scripts/verify-config-volatile.mjs dist/index.js` **35/35**。
+- [x] 提交 `36ca282`（lib/client.js + factory-body.js）。
+- [x] CHANGELOG Unreleased 新增条目；progress.md 记录会话；本 task_plan 落盘。
+- ⚠️ GUI 401 门禁，无法浏览器级验证；纯 client，语法+全量测试为最强自动验证。
+
+### 错误
+| 错误 | 尝试次数 | 解决方案 |
+|------|---------|---------|
+| 首版在 fresh-arm 时无条件强制 `_scheduleAutoContinueEmit()`，即使同时 mustWaitForAnswer | 1 | 改为 preserve 原始 fall-through：fresh-arm 仍走共享门控，mustWaitForAnswer 早退不调度，仅 reset 标志搭便车 |
+| 正常收尾对「守卫从未武装」的普通回合也 return true → 日常对话误弹「正常收尾」toast | 1 | 收窄为仅当 active armed guard 真的 stand down（归零=重置）才 return true，否则 publish + return false |

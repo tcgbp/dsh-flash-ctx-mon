@@ -10,7 +10,7 @@
 // consumer must make from silence. That inference is what this module helps
 // express, in a form that is unit-testable.
 //
-// Like src-client/auto-retry.js this module is deliberately STATELESS and
+// Like src-client/auto-continue.js this module is deliberately STATELESS and
 // PURE (data + guards only). No timers, no session access, no DOM: the
 // stateful ledger lives inline in factory-body.js (wired into _processEntries
 // on turn/start and turn/end) and composes these helpers against each session
@@ -20,7 +20,7 @@
 //
 // The module only REMINDS/FLAGS; it never auto-continues. Form ① may signal a
 // host anomaly, and blindly re-prompting would repeatedly fail and bill tokens
-// (as opposed to auto-retry, which deliberately continues on a known retryable
+// (as opposed to auto-continue, which deliberately continues on a known retryable
 // end reason).
 
 /** One open turn: the wall-clock it was first observed opened, plus which

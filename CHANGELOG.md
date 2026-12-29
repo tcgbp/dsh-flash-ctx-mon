@@ -11,7 +11,105 @@ thresholds, and offers a **session skills chip** that lists the skills the curre
 session has actually loaded. It is client-side only; the host half exists just to
 hold the settings namespace and schema.
 
+## 0.2.5
+
+**兼容声明放宽，无功能改动。** `engines.dsh` 由 `>=0.2.1-rc.1 <0.3.0` 改为 `>=0.2.1-rc.1 <1.0.0-0`：DSH 0.4.0 不再因上限拒载，0.2.x 下限保持不变，1.0 作为下一道兼容闸门。已用 DSH 自身的 `evaluatePluginCompatibility()` 在 0.4.0-rc.1 上实测通过。下方 Unreleased 段落为尚未归入某次发布的累积改动。
+
+
 ## Unreleased
+
+**Fixed the settings panel crashing with `_listArmedSessions is not defined`.**
+Opening 设置 → 上下文监控 after 0.2.4 threw a `ReferenceError` and rendered an
+empty panel: the cross-session armed list called the token source's *private*
+helpers (`_listArmedSessions`, `_disarmAutoContinue`, `_writeAutoContinuePref`,
+`_armedListCache`) directly from module scope, where they are not in scope —
+they live inside `createSessionEventTokenSource()`'s closure. The same mistake
+silently disabled the two re-arm affordances (the resident ↻ chip and the
+paused send chip): their calls were wrapped in `try {} catch {}`, so clicking
+did nothing. All four surfaces now go through the active token source's public
+API, which gained `listArmedSessions` / `setSessionArmed` for the inventory and
+is reached via a new module-level `_rearmActiveRunner()` for re-arming.
+
+Internal:
+- `_rearmActiveRunner()` delegates to `_activeTokenSource.armAutoContinue()`,
+  used by `_placeAutoContinueRearm` and the composer send chip.
+- Dropped a dead duplicate `SKILL_CONTENT_PREFIX` declaration in
+  `factory-body.js` (it shadowed the `skill-detect.js` import and used to make
+  esbuild emit `SKILL_CONTENT_PREFIX2`).
+- New `test/client-scope.test.js` runs the TypeScript checker over
+  `factory-body.js` and fails on TS2304/TS2552/TS2448, so any out-of-scope
+  reference in that file (invisible to esbuild, fatal at runtime) is caught by
+  `npm test`.
+
+**Opening auto-continue with a bare continue word now shows a confirmation toast.**
+When you type a bare continue word (`继续` / continue / cont / resume / res / the
+configured `continue text`) and the session actually arms auto-continue from a
+not-running state, the client surfaces **one** 🔁 info toast naming the detected
+input and the opened budget state — e.g.
+*检测到输入“继续”，已为本会话开启自动继续（预算 5/5） · 会话 {id}* /
+`Detected input "继续" — auto-continue is now on for this session (budget 5/5) · session {id}`.
+It fires only on the real non-running → armed transition (an already-armed session
+returns early), claims the pending exactly once, and is independent of the existing
+"exited" alert channel; disarming/parking/budget-gating logic is untouched.
+
+Internal:
+- New module-level `_autoContinueArmedPending` (data-layer → provider channel,
+  mirroring `_autoContinueExitedPending`): `_autoArmOnContinue` writes
+  `{ sessionId, text, at, workspace, sessionName, maxConsecutive, remaining, paused, scheduled }`
+  only when arming actually succeeded (`opened.armed`), resolving the friendly
+  location strings in the shallow data-layer scope first.
+- `poll()`'s new "auto-continue opened" block (after the exited block, before the
+  turn-verdict block) matches the pending against `tokenSource.getSessionId()`,
+  nulls it to fire once, and pushes an `info` alert (`ctx-auto-continue-armed-{at}`);
+  the deep `message` closure captures only plain locals (`t()` plus the pre-resolved
+  `armedLoc`), avoiding the documented esbuild cross-scope rename crash.
+- New i18n keys `alertAutoContinueArmed`, `autoContinueArmedInput`,
+  `autoContinueArmedBudget` in zh and en.
+
+**The "Skill used" alert's detail page now shows the session-skills detail.**
+Opening a 🧩 "使用了技能" alert now shows the same per-skill info the "本会话使用的技能"
+section lists — invocation method (模型调用/用户调用 with its `×count` when used more
+than once), total use count, first/last use timestamps, the catalog description, and
+the SKILL.md path. Because the host's alert-detail modal renders only plain `message`
+text (`white-space: pre-wrap` turns `\n` into real line breaks), the block is composed
+as a multi-line text block: the skill name leads it, then the four usage lines, then
+description + SKILL.md path once the async catalog resolves (with the same
+loading / failed / no-description states the skills section uses). The always-on
+session-skills view in the config modal is unchanged.
+
+Internal:
+- `poll()`'s skill alert now captures the fresh skill's tracker record at claim time
+  (`getSkillsFor(sessionId)`) and hands it to `trackSkillAlertDetail`, which stores a
+  module-level `_skillAlertDetail[skillName]` snapshot and starts the cached
+  `fetchSkillCatalog(_prefCtx, sessionId)` fetch; the resolve/reject patches
+  `description`/`path`/`status` in place (guarded by `sessionId` so a stale session's
+  late response can't clobber a newer one). The alert `message` closure reads it lazily,
+  so a late catalog response still enriches an already-open detail page.
+- New formatter `skillAlertDetailText(name)` composes the text block from the snapshot;
+  `frMilli` formats timestamps (same `toLocaleString` semantics as the section).
+- New i18n keys `ctxSkillsViaLabel`, `ctxSkillsDesc`, `ctxSkillsPath` in zh and en; the
+  per-skill alert id `ctx-skill-used-{name}` and one-alert-per-skill claim ledger are unchanged.
+
+**Renamed the "auto-retry" vocabulary to "auto-continue" across the codebase.**
+Identifying with what the feature actually does (it keeps prompting the model to
+continue a stuck turn, not retry on error), every internal symbol, i18n key,
+DOM data-attribute, config key and README reference now speaks in `auto-continue`
+terms: `armAutoRetry`/`disarmAutoRetry` → `armAutoContinue`/`disarmAutoContinue`,
+`getAutoRetryView` → `getAutoContinueView`,
+`autoRetryGraceMs`/`autoRetryCooldownMs`/`autoRetryMaxConsecutive`/`autoRetryMaxBackoffMs`/`autoRetryContinueText`/`autoRetryEchoWindowMs` →
+`autoContinueGraceMs`/`autoContinueCooldownMs`/`autoContinueMaxConsecutive`/`autoContinueMaxBackoffMs`/`autoContinueText`/`autoContinueEchoWindowMs`.
+The reserved prime `AUTO_RETRY_EXIT_REASONS` (`['budget','prompt-failed','settled']`)
+becomes `AUTO_CONTINUE_EXIT_REASONS` with its exact value and `'settled'`-disarm
+behaviour unchanged. The deliberately generic `RETRYABLE_END_REASONS` /
+`isRetryableEnd` and the raw continue-word detection are intentionally left as-is.
+`src-client/auto-retry.js` and `test/auto-retry.test.js` were `git mv`'d to
+`src-client/auto-continue.js` and `test/auto-continue.test.js`.
+**Storage-compat:** the persisted per-session map moves from the legacy localStorage
+key `dsh-flash-ctx-mon:autoretry-sessions` to `dsh-flash-ctx-mon:autocontinue-sessions`;
+`_readAutoContinuePref` still reads the old key and migrates it forward on first
+read, so sessions a user last left **armed** before this change re-arm (no state loss).
+Upstream package ref `@frog755/dsh-client-auto-retry` is retained verbatim in
+`docs/auto-retry-integration-design.zh-CN.md`.
 
 **A normally-settled turn is again a stand-down exit condition (restores the
 pre-0.2.3 guard).** When `turn/end` fires for a turn that is not retryable (not
@@ -55,6 +153,23 @@ Catalog** action, and the now-unused `sourceLabelKey` import are dropped; window
 resolution code keeps only the sources it actually uses, and the `tokens.js`
 source-tag machinery remains exported only because the retired-map regression
 test still documents it.
+
+**The "本轮对话判定" toast only appears when the auto-continue counter is judged
+to need reset.** The turn-ending judgement info alert is gated on the value
+`_handleTurnEnd` returns — whether that live turn-ending actually **reset** the
+consecutive counter. It shows only at the two meaningful boundaries: a normal
+settled completion that stood an **active** auto-continue run down (budget
+zeroed, so this is a stand-down reset), or a retryable end that found the guard
+idle and freshly re-seeded the budget (a fresh run start). Everything else stays
+quiet: a mid-run retry that keeps the **same** budget counting down, a
+question-ending that leaves the counter untouched, a budget-paused turn, and all
+replays. Before this change the toast fired on every live turn/end regardless of
+whether the counter changed. `_handleTurnEnd` now returns a boolean reset flag —
+fresh-arm ⇒ `true` (re-seed), active-stand-down ⇒ `true` (zeroed), and `false`
+for already-armed continues, question-endings, budget pauses and no-ops — and
+the verdict writer only classifies/queues the toast when that flag is true.
+Exit-alert behaviour is unchanged ("不发退出告警": a settled stand-down stays
+silent, escalation continues via `_noteAutoContinueExit`).
 
 **A question-ending model output no longer triggers an automatic "继续".** When a
 turn's final assistant text contains a question mark (`?` or `？`), the model is

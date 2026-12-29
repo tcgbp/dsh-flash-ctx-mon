@@ -4,7 +4,7 @@
 > 运行环境：DSH `0.2.2-rc.1`（latest line，版本矩阵 §3 的 19 个 breaking changes 适用，尤其是
 > `2026-09-30-job-session-lifecycle` 与 `2026-09-16-session-format-v4` 两处 recent 变更需按本版本语义核对）。
 > 集成落地：`dsh-flash-ctx-mon` 插件（`SessionEventTokenSource` 已订阅会话事件并读 `turn/end`；
-> `auto-retry.js` 已覆盖「有 `turn/end` 但异常结束」一侧）。
+> `auto-continue.js` 已覆盖「有 `turn/end` 但异常结束」一侧）。
 > 红线：只用文档化扩展点；不新增 session event `type`；不轮询 `agent/status`/`agent`；
 > 优先用 session 事件与「中断/中止」语义。
 

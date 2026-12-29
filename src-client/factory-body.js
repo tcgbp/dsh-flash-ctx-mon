@@ -34,7 +34,7 @@ import {
 } from './tokens.js'
 import { SKILL_CONTENT_PREFIX, parseSkillBlock, findSkillBlock } from './skill-detect.js'
 import { extractWindowFromError, isContextLimitError } from './ctx-window.js'
-// stateful AutoRetryRunner is composed inline below against the current session
+// stateful AutoContinueRunner is composed inline below against the current session
 // binding, but the guards/transitions are pure and unit-tested here).
 import {
   RETRYABLE_END_REASONS,
@@ -45,6 +45,7 @@ import {
   makeDisarmedState,
   armState,
   shouldAutoContinue,
+  allowsPostEndEmit,
   consumeContinuation,
   isSelfEcho,
   isHandoffStub,
@@ -52,9 +53,10 @@ import {
   retryAttemptKey,
   requestIdForAttempt,
   isPersistenceArmed,
-  applyAutoRetryPref,
-  AUTORETRY_SESSION_KEY,
-} from './auto-retry.js'
+  armedSessionIds,
+  applyAutoContinuePref,
+  AUTOCONTINUE_SESSION_KEY,
+} from './auto-continue.js'
 import {
   makeLedger,
   noteOpenTurn,
@@ -98,10 +100,14 @@ window.__ModuleLoader__.load({
       ctxSkillsScope: '仅统计当前会话，不含子代理与其他会话',
       ctxSkillsViaModel: '模型调用',
       ctxSkillsViaUser: '用户调用',
+      ctxSkillsViaLabel: '调用方式',
       ctxSkillsCount: '次数',
       ctxSkillsFirst: '首次',
       ctxSkillsLast: '最近',
       ctxSkillsOpen: '在侧栏打开',
+      ctxSkillsOpenFailed: '在侧栏打开失败',
+      ctxSkillsDesc: '描述：',
+      ctxSkillsPath: 'SKILL.md 路径：',
       ctxSkillsLoading: '正在读取技能目录…',
       ctxSkillsFailed: '技能目录读取失败',
       ctxSkillsRetry: '重试',
@@ -132,48 +138,59 @@ window.__ModuleLoader__.load({
       ctxSrcUnknown: '未知',
       ctxNoWindow: '—',
       // Auto-Retry / auto-continue
-      ctxAutoRetrySection: '自动继续',
-      autoRetryGraceMs: '重试宽限期',
-      autoRetryGraceMsTip: '回合异常结束后等待多久才自动补发“继续”。建议 3–8 秒，给模型长输出留出收尾时间。',
-      autoRetryCooldownMs: '冷却间隔',
-      autoRetryCooldownMsTip: '同一会话两次自动补发的最大频率（间隔上限）。防止“继续”连发烧钱。',
-      autoRetryMaxConsecutive: '连续次数上限',
-      autoRetryMaxConsecutiveTip: '连续补发达到此次数仍未完成即暂停，等待人工介入。',
-      autoRetryMaxBackoffMs: '最大退避',
-      autoRetryMaxBackoffMsTip: '指数退避的上限：连续失败越久，两次补发的间隔越长，但不会超过此值。',
-      autoRetryContinueText: '“继续”文本',
-      autoRetryContinueTextTip: '自动补发的消息内容。连同请求 ID 一起用于识别自身回显，请保持默认值。',
-      autoRetryEchoWindowMs: '回显识别窗口',
-      autoRetryEchoWindowMsTip: '发送“继续”后，在该窗口内收到的同名消息视为自身回显，不计入人工输入。',
-      // Auto-retry runner live status (resident overlay)
-      autoRetryRunnerSection: '自动继续状态',
-      autoRetryStateStopped: '已停止',
-      autoRetryStateArmed: '待命中',
-      autoRetryStateScheduled: '已排程',
-      autoRetryStatePaused: '已暂停，等待人工输入',
-      autoRetryRearmHint: '重新开启自动继续（预算重置为满，恢复待命）',
-      autoRetryAccumLabel: '累计重试',
-      autoRetryCooldownLabel: '冷却剩余',
-      autoRetryScheduledLabel: '即将补发',
-      autoRetryArmNow: '立即补发一次（发送“继续”）',
-      autoRetryDisarm: '停止自动继续',
-      autoRetryHint: '自动继续已开启',
+      ctxAutoContinueSection: '自动继续',
+      autoContinueGraceMs: '重试宽限期',
+      autoContinueGraceMsTip: '回合异常结束后等待多久才自动补发“继续”。建议 3–8 秒，给模型长输出留出收尾时间。',
+      autoContinueCooldownMs: '冷却间隔',
+      autoContinueCooldownMsTip: '同一会话两次自动补发的最大频率（间隔上限）。防止“继续”连发烧钱。',
+      autoContinueMaxConsecutive: '连续次数上限',
+      autoContinueMaxConsecutiveTip: '连续补发达到此次数仍未完成即暂停，等待人工介入。',
+      autoContinueMaxBackoffMs: '最大退避',
+      autoContinueMaxBackoffMsTip: '指数退避的上限：连续失败越久，两次补发的间隔越长，但不会超过此值。',
+      autoContinueText: '“继续”文本',
+      autoContinueTextTip: '自动补发的消息内容。连同请求 ID 一起用于识别自身回显，请保持默认值。',
+      autoContinueEchoWindowMs: '回显识别窗口',
+      autoContinueEchoWindowMsTip: '发送“继续”后，在该窗口内收到的同名消息视为自身回显，不计入人工输入。',
+      autoContinueIndicator: '自动继续状态指示器',
+      autoContinueIndicatorTip: '选择在哪些位置显示自动继续状态。',
+      autoContinueIndicatorRing: 'Flash 图标描边',
+      autoContinueIndicatorRingTip: '在常驻悬浮的 Flash 图标上叠加显示自动继续状态（发光描边、尝试次数角标与暂停时的“重新开启”按钮）。关闭后该图标不再渲染任何自动继续指示。',
+      autoContinueIndicatorSend: '输入框组件',
+      autoContinueIndicatorSendTip: '在对话输入框发送按钮旁显示紧凑的自动继续状态标识（自动继续 / 即将自动继续 / 已暂停）。',
+      autoContinueRearmHint: '重新开启自动继续（预算重置为满，恢复待命）',
+      autoContinueHint: '自动继续已开启',
+      autoContinueArmedListTitle: '已武装的会话',
+      autoContinueArmedListHint: '自动继续的运行器一次只守护一个会话；这里列出所有仍被记住为「已武装」的会话，切换过去即会接着生效。',
+      autoContinueArmedListEmpty: '没有会话处于武装状态',
+      autoContinueArmedListCurrent: '当前',
+      autoContinueArmedListDisarm: '取消武装',
+      autoContinueArmedListMissing: '会话已不存在',
+      autoContinueArmedListPurge: '清理失效项',
+      autoContinueArmedListOpen: '打开该会话',
       // Composer send-button indicator (§8b) — compact per-state labels
-      autoRetrySendArmed: '自动继续',
-      autoRetrySendScheduled: '即将自动继续',
-      autoRetrySendPaused: '已暂停',
+      autoContinueSendArmed: '自动继续',
+      autoContinueSendScheduled: '即将自动继续',
+      autoContinueSendPaused: '已暂停',
+      autoContinueSendChipOpen: '点击查看已武装的会话',
+      autoContinuePopRearm: '重新开启自动继续',
+      autoContinuePopClose: '关闭',
       // Auto-continue exited (info alert with the reason)
-      alertAutoRetryExited: '已退出自动继续',
-      autoRetryExitedReasonBudget: '已连续自动继续达到上限，暂停等待人工输入',
-      autoRetryExitedReasonPromptFailed: '自动补发「继续」失败，已停止自动继续',
-      autoRetryExitedReasonSettled: '本轮已正常收尾，将暂停本会话的自动继续状态',
+      alertAutoContinueExited: '已退出自动继续',
+      autoContinueExitedReasonBudget: '已连续自动继续达到上限，暂停等待人工输入',
+      autoContinueExitedReasonPromptFailed: '自动补发「继续」失败，已停止自动继续',
+      autoContinueExitedReasonSettled: '本轮已正常收尾，将暂停本会话的自动继续状态',
+      // Auto-continue opened by the user's bare continue word (info alert
+      // naming the detected input and the opened budget).
+      alertAutoContinueArmed: '已开启自动继续',
+      autoContinueArmedInput: '检测到输入“{value}”，已为本会话开启自动继续',
+      autoContinueArmedBudget: '（预算 {max} 次）',
       // Location suffix appended to the exited-alert so the user can locate the
       // workspace + session that just left auto-continue.
-      autoRetryExitedLocSid: '会话 {value}',
-      autoRetryExitedLocWs: '工作区 {value}',
-      autoRetryExitedLocSep: '，',
-      autoRetryExitedLocOpen: '（',
-      autoRetryExitedLocClose: '）',
+      autoContinueExitedLocSid: '会话 {value}',
+      autoContinueExitedLocWs: '工作区 {value}',
+      autoContinueExitedLocSep: '，',
+      autoContinueExitedLocOpen: '（',
+      autoContinueExitedLocClose: '）',
       // Turn-ending judgement (info alert naming how the settled turn ended)
       turnVerdictTitle: '本轮对话判定',
       turnVerdictNormal: '正常收尾',
@@ -184,7 +201,7 @@ window.__ModuleLoader__.load({
       turnVerdictHandoff: '模型只承诺了后续（待继续）',
       turnVerdictDetail: '（{value}）',
       // Quick-control switch label (one-click manual off / re-arm)
-      autoRetryQuickLabel: '自动继续',
+      autoContinueQuickLabel: '自动继续',
       // Alert preview
       alertPreviewToggle: '查看告警消息样例',
     }
@@ -208,10 +225,14 @@ window.__ModuleLoader__.load({
       ctxSkillsScope: 'Current session only — subagents and other sessions are excluded',
       ctxSkillsViaModel: 'Model',
       ctxSkillsViaUser: 'User',
+      ctxSkillsViaLabel: 'Via',
       ctxSkillsCount: 'Uses',
       ctxSkillsFirst: 'First',
       ctxSkillsLast: 'Last',
       ctxSkillsOpen: 'Open in sidebar',
+      ctxSkillsOpenFailed: 'Could not open in sidebar',
+      ctxSkillsDesc: 'Description: ',
+      ctxSkillsPath: 'SKILL.md path: ',
       ctxSkillsLoading: 'Reading the skill catalog…',
       ctxSkillsFailed: 'Skill catalog unavailable',
       ctxSkillsRetry: 'Retry',
@@ -242,48 +263,59 @@ window.__ModuleLoader__.load({
       ctxSrcUnknown: 'Unknown',
       ctxNoWindow: '—',
       // Auto-Retry / auto-continue
-      ctxAutoRetrySection: 'Auto-Retry',
-      autoRetryGraceMs: 'Retry grace period',
-      autoRetryGraceMsTip: 'How long to wait after an abnormal turn/end before auto-sending “continue”. Recommended 3–8s so a long model output can finish.',
-      autoRetryCooldownMs: 'Cooldown interval',
-      autoRetryCooldownMsTip: 'Minimum spacing between two auto-continues in the same session. Prevents “continue” from burning tokens.',
-      autoRetryMaxConsecutive: 'Max consecutive',
-      autoRetryMaxConsecutiveTip: 'Pause and wait for the user once this many consecutive auto-continues still did not finish the turn.',
-      autoRetryMaxBackoffMs: 'Max backoff',
-      autoRetryMaxBackoffMsTip: 'Ceiling of the exponential backoff: the more times it fails, the longer the gap — but never more than this.',
-      autoRetryContinueText: '“Continue” text',
-      autoRetryContinueTextTip: 'The message auto-continue sends. Used (with the request id) to recognize self-echo; keep the default.',
-      autoRetryEchoWindowMs: 'Echo window',
-      autoRetryEchoWindowMsTip: 'Messages with the same text received within this window after a “continue” are treated as self-echo, not user input.',
-      // Auto-retry runner live status (resident overlay)
-      autoRetryRunnerSection: 'Auto-retry runner',
-      autoRetryStateStopped: 'Stopped',
-      autoRetryStateArmed: 'Armed',
-      autoRetryStateScheduled: 'Scheduled',
-      autoRetryStatePaused: 'Paused — waiting for you',
-      autoRetryRearmHint: 'Re-open auto-continue (resets the budget and returns to armed)',
-      autoRetryAccumLabel: 'Retried',
-      autoRetryCooldownLabel: 'Cooldown',
-      autoRetryScheduledLabel: 'Sends in',
-      autoRetryArmNow: 'Continue now (send “continue”)',
-      autoRetryDisarm: 'Stop auto-continue',
-      autoRetryHint: 'auto-continue active',
+      ctxAutoContinueSection: 'Auto-Retry',
+      autoContinueGraceMs: 'Retry grace period',
+      autoContinueGraceMsTip: 'How long to wait after an abnormal turn/end before auto-sending “continue”. Recommended 3–8s so a long model output can finish.',
+      autoContinueCooldownMs: 'Cooldown interval',
+      autoContinueCooldownMsTip: 'Minimum spacing between two auto-continues in the same session. Prevents “continue” from burning tokens.',
+      autoContinueMaxConsecutive: 'Max consecutive',
+      autoContinueMaxConsecutiveTip: 'Pause and wait for the user once this many consecutive auto-continues still did not finish the turn.',
+      autoContinueMaxBackoffMs: 'Max backoff',
+      autoContinueMaxBackoffMsTip: 'Ceiling of the exponential backoff: the more times it fails, the longer the gap — but never more than this.',
+      autoContinueText: '“Continue” text',
+      autoContinueTextTip: 'The message auto-continue sends. Used (with the request id) to recognize self-echo; keep the default.',
+      autoContinueEchoWindowMs: 'Echo window',
+      autoContinueEchoWindowMsTip: 'Messages with the same text received within this window after a “continue” are treated as self-echo, not user input.',
+      autoContinueIndicator: 'Auto-continue status indicators',
+      autoContinueIndicatorTip: 'Choose where to show auto-continue status.',
+      autoContinueIndicatorRing: 'Flash icon outline',
+      autoContinueIndicatorRingTip: 'Overlay the auto-continue state on the resident floating Flash icon (glow ring, attempt badge, and a “re-arm” button while paused). Turn this off to show no auto-continue indication on the icon.',
+      autoContinueIndicatorSend: 'Input composer chip',
+      autoContinueIndicatorSendTip: 'Show a compact auto-continue status chip beside the send button (auto-continuing / will auto-continue soon / paused).',
+      autoContinueRearmHint: 'Re-open auto-continue (resets the budget and returns to armed)',
+      autoContinueHint: 'auto-continue active',
+      autoContinueArmedListTitle: 'Armed sessions',
+      autoContinueArmedListHint: 'The auto-continue runner guards one session at a time; every session still remembered as armed is listed here and takes over when you switch to it.',
+      autoContinueArmedListEmpty: 'No session is armed',
+      autoContinueArmedListCurrent: 'current',
+      autoContinueArmedListDisarm: 'Disarm',
+      autoContinueArmedListMissing: 'session no longer exists',
+      autoContinueArmedListPurge: 'Clean up missing',
+      autoContinueArmedListOpen: 'Open this session',
       // Composer send-button indicator (§8b) — compact per-state labels
-      autoRetrySendArmed: 'auto-continue',
-      autoRetrySendScheduled: 'auto-send soon',
-      autoRetrySendPaused: 'paused',
+      autoContinueSendArmed: 'auto-continue',
+      autoContinueSendScheduled: 'auto-send soon',
+      autoContinueSendPaused: 'paused',
+      autoContinueSendChipOpen: 'click to see armed sessions',
+      autoContinuePopRearm: 'Re-open auto-continue',
+      autoContinuePopClose: 'Close',
       // Auto-continue exited (info alert with the reason)
-      alertAutoRetryExited: 'Auto-continue turned off',
-      autoRetryExitedReasonBudget: 'Reached the auto-continue limit — paused for your input',
-      autoRetryExitedReasonPromptFailed: 'Auto-continue was rejected — stopped sending "继续"',
-      autoRetryExitedReasonSettled: 'This turn ended normally — auto-continue for this session is now paused',
+      alertAutoContinueExited: 'Auto-continue turned off',
+      autoContinueExitedReasonBudget: 'Reached the auto-continue limit — paused for your input',
+      autoContinueExitedReasonPromptFailed: 'Auto-continue was rejected — stopped sending "继续"',
+      autoContinueExitedReasonSettled: 'This turn ended normally — auto-continue for this session is now paused',
+      // Auto-continue opened by the user's bare continue word (info alert
+      // naming the detected input and the opened budget).
+      alertAutoContinueArmed: 'Auto-continue turned on',
+      autoContinueArmedInput: 'Detected input "{value}" — auto-continue is now on for this session',
+      autoContinueArmedBudget: ' (budget {max})',
       // Location suffix appended to the exited-alert so the user can locate the
       // workspace + session that just left auto-continue.
-      autoRetryExitedLocSid: 'session {value}',
-      autoRetryExitedLocWs: 'workspace {value}',
-      autoRetryExitedLocSep: ', ',
-      autoRetryExitedLocOpen: ' (',
-      autoRetryExitedLocClose: ')',
+      autoContinueExitedLocSid: 'session {value}',
+      autoContinueExitedLocWs: 'workspace {value}',
+      autoContinueExitedLocSep: ', ',
+      autoContinueExitedLocOpen: ' (',
+      autoContinueExitedLocClose: ')',
       // Turn-ending judgement (info alert naming how the settled turn ended)
       turnVerdictTitle: 'Turn ending judgement',
       turnVerdictNormal: 'Ended normally',
@@ -294,7 +326,7 @@ window.__ModuleLoader__.load({
       turnVerdictHandoff: 'Model only promised a follow-up (to continue)',
       turnVerdictDetail: ' ({value})',
       // Quick-control switch label (one-click manual off / re-arm)
-      autoRetryQuickLabel: 'Auto-continue',
+      autoContinueQuickLabel: 'Auto-continue',
       // Alert preview
       alertPreviewToggle: 'View alert message samples',
     }
@@ -337,15 +369,15 @@ window.__ModuleLoader__.load({
     }
 
     /** Map an auto-continue exit reason to its i18n key. A manual stop never
-     *  alerts (see AUTO_RETRY_EXIT_REASONS), and only reasons that survive the
-     *  gating in _noteAutoRetryExit are surfaced — consecutive-budget exhaustion,
+     *  alerts (see AUTO_CONTINUE_EXIT_REASONS), and only reasons that survive the
+     *  gating in _noteAutoContinueExit are surfaced — consecutive-budget exhaustion,
      *  a host-rejected auto-continue prompt, and a normal settled turn (which,
      *  per the restored product decision in _handleTurnEnd, pauses the current
      *  session's auto-continue). */
-    function autoRetryExitedReasonKey(reason) {
-      if (reason === 'prompt-failed') return 'autoRetryExitedReasonPromptFailed'
-      if (reason === 'settled') return 'autoRetryExitedReasonSettled'
-      return 'autoRetryExitedReasonBudget'
+    function autoContinueExitedReasonKey(reason) {
+      if (reason === 'prompt-failed') return 'autoContinueExitedReasonPromptFailed'
+      if (reason === 'settled') return 'autoContinueExitedReasonSettled'
+      return 'autoContinueExitedReasonBudget'
     }
 
     /** Build the location suffix for the "exited auto-continue" alert so the
@@ -357,13 +389,13 @@ window.__ModuleLoader__.load({
      *  fires for the current session), and the workspace is included when the
      *  session list reports a cwd. Returns an empty string when neither is
      *  available (defensive; should not happen). */
-    function autoRetryExitedLocate(sessionId, workspace, sessionName) {
+    function autoContinueExitedLocate(sessionId, workspace, sessionName) {
       var bits = []
       var sidShown = (typeof sessionName === 'string' && sessionName) ? sessionName : sessionId
-      if (sidShown != null && sidShown !== '') bits.push(t('autoRetryExitedLocSid').replace('{value}', String(sidShown)))
-      if (workspace) bits.push(t('autoRetryExitedLocWs').replace('{value}', workspace))
+      if (sidShown != null && sidShown !== '') bits.push(t('autoContinueExitedLocSid').replace('{value}', String(sidShown)))
+      if (workspace) bits.push(t('autoContinueExitedLocWs').replace('{value}', workspace))
       if (!bits.length) return ''
-      return t('autoRetryExitedLocOpen') + bits.join(t('autoRetryExitedLocSep')) + t('autoRetryExitedLocClose')
+      return t('autoContinueExitedLocOpen') + bits.join(t('autoContinueExitedLocSep')) + t('autoContinueExitedLocClose')
     }
 
     /** Functional label helper — returns a function that calls t() so the label updates on locale change. */
@@ -384,12 +416,14 @@ window.__ModuleLoader__.load({
       ctxPollBase: 20000,
       ctxPollMin: 2000,
       // Auto-Retry / auto-continue tuning (mirrors src/index.ts volatile fields)
-      autoRetryGraceMs: 5000,
-      autoRetryCooldownMs: 20000,
-      autoRetryMaxConsecutive: 4,
-      autoRetryMaxBackoffMs: 300000,
-      autoRetryContinueText: '继续',
-      autoRetryEchoWindowMs: 30000,
+      autoContinueGraceMs: 5000,
+      autoContinueCooldownMs: 20000,
+      autoContinueMaxConsecutive: 4,
+      autoContinueMaxBackoffMs: 300000,
+      autoContinueText: '继续',
+      autoContinueEchoWindowMs: 30000,
+      autoContinueIndicatorRing: true,
+      autoContinueIndicatorSend: true,
     }
 
     var _ctxPrefs = Object.assign({}, _CTX_ALERT_DEFAULTS)
@@ -477,12 +511,12 @@ var _PREFS_MAX_RETRIES = 8
           ctxThresholdError: resolved.ctxThresholdError,
           ctxPollBase: resolved.ctxPollBase,
           ctxPollMin: resolved.ctxPollMin,
-          autoRetryGraceMs: resolved.autoRetryGraceMs,
-          autoRetryCooldownMs: resolved.autoRetryCooldownMs,
-          autoRetryMaxConsecutive: resolved.autoRetryMaxConsecutive,
-          autoRetryMaxBackoffMs: resolved.autoRetryMaxBackoffMs,
-          autoRetryContinueText: resolved.autoRetryContinueText,
-          autoRetryEchoWindowMs: resolved.autoRetryEchoWindowMs,
+          autoContinueGraceMs: resolved.autoContinueGraceMs,
+          autoContinueCooldownMs: resolved.autoContinueCooldownMs,
+          autoContinueMaxConsecutive: resolved.autoContinueMaxConsecutive,
+          autoContinueMaxBackoffMs: resolved.autoContinueMaxBackoffMs,
+          autoContinueText: resolved.autoContinueText,
+          autoContinueEchoWindowMs: resolved.autoContinueEchoWindowMs,
         }
         if (typeof ns.revision === 'number') _hostRevision = ns.revision
         console.log('[dsh-flash-ctx-mon] preferences loaded from ' + CTX_MON_NS + ' namespace')
@@ -513,6 +547,14 @@ var _PREFS_MAX_RETRIES = 8
     function _alertStr(key) {
       var v = _ctxPrefs && _ctxPrefs[key]
       return (typeof v === 'string' && v) || _CTX_ALERT_DEFAULTS[key] || ''
+    }
+
+    /** Read a boolean alert preference, with default. `_alertPref` is number /
+     *  object oriented, so booleans need their own reader to avoid falling
+     *  back to the default when the stored value is `false`. */
+    function _alertBool(key) {
+      var v = _ctxPrefs && _ctxPrefs[key]
+      return typeof v === 'boolean' ? v : !!_CTX_ALERT_DEFAULTS[key]
     }
 
     /** Write an alert preference through the preference bridge (host + memory). */
@@ -769,13 +811,20 @@ var _PREFS_MAX_RETRIES = 8
      *  The MonitorConfigModal reads token estimates from this. */
     var _activeTokenSource = null
 
+    /** The client shell's workspace navigation service (`uiWorkspace`), captured
+     *  from the plugin context in apply(). The armed-session inventory lives at
+     *  module scope and cannot switch sessions by itself, so it reaches the
+     *  shell through this handle: `openSession(id)` focuses/opens that session
+     *  exactly like a sidebar click. Null when the service is unavailable. */
+    var _workspaceNavigation = null
+
     /** Optional hook the quick-control auto-continue switch registers so the
      *  token source can nudge it to re-evaluate its visible()/getValue() when a
      *  session bind (or un-bind) transition happens. The switch only appears
      *  once a session is bound, so this is what makes it appear/disappear
      *  immediately on bind success instead of waiting for the user's next
      *  unrelated panel action. Null while the switch is not registered. */
-    var _notifyAutoRetryQuick = null
+    var _notifyAutoContinueQuick = null
 
     /** The most recent session id the rendered panel reported for binding. Kept
      *  at module scope so a SkillChip that mounts before its target source has
@@ -795,19 +844,79 @@ var _PREFS_MAX_RETRIES = 8
      *  surface agrees on one source of truth. */
     function _getRunnerActive() {
       var src = _activeTokenSource
-      if (!src || typeof src.getAutoRetryView !== 'function') return false
+      if (!src || typeof src.getAutoContinueView !== 'function') return false
       var view = null
-      try { view = src.getAutoRetryView() || null } catch (_) { return false }
+      try { view = src.getAutoContinueView() || null } catch (_) { return false }
       if (!view) return false
       var st = view.state
       return st === 'armed' || st === 'scheduled' || st === 'paused'
     }
 
+    /** Re-arm the bound session's runner from a MODULE-scope surface (the
+     *  resident rearm chip, the composer send chip). The runner's state and
+     *  mutators live inside createSessionEventTokenSource's closure, so module
+     *  code can only reach them through the active token source's public API —
+     *  calling the inner helpers directly throws ReferenceError. Returns true
+     *  when a re-arm was dispatched. */
+    function _rearmActiveRunner() {
+      var src = _activeTokenSource
+      if (!src || typeof src.armAutoContinue !== 'function') return false
+      try { src.armAutoContinue(); return true } catch (_) { return false }
+    }
+
+    /** Resolve the shell navigation service for the armed-session inventory.
+     *  The apply-time capture can miss a service registered afterwards, so this
+     *  re-asks the client context once per render while unresolved. */
+    function _resolveWorkspaceNavigation() {
+      if (_workspaceNavigation && typeof _workspaceNavigation.openSession === 'function') {
+        return _workspaceNavigation
+      }
+      try {
+        if (_prefCtx && typeof _prefCtx.get === 'function') {
+          _workspaceNavigation = _prefCtx.get('uiWorkspace') || null
+        }
+      } catch (_) {}
+      return _workspaceNavigation
+    }
+
     /** Optional live bridge for the resident overlay (§6). Integration code may
-     *  attach a `{ notify(view) }` object here to subscribe to auto-retry view
+     *  attach a `{ notify(view) }` object here to subscribe to auto-continue view
      *  publishes; while null the publishes are a no-op and the overlay reads
-     *  snapshots directly from _activeTokenSource.getAutoRetryView(). */
-    var _autoRetryStore = null
+     *  snapshots directly from _activeTokenSource.getAutoContinueView(). */
+    var _autoContinueStore = null
+
+    /** Live listeners + last-view replay for the composer send-status chip
+     *  (§8b). The send button lives OUTSIDE the flash trigger overlay, so the
+     *  cross-plugin stylesheet that recolours dsh-flash's own button cannot
+     *  reach it; a React slot inside `conversation.input.right` renders this
+     *  chip instead. The module-level channel decouples the component from
+     *  token-source setup timing — the same "no racing" pattern the resident
+     *  overlay store uses (§6), but as a plain pub/sub so a React component
+     *  can subscribe and re-render on every publish. Disposed with the factory.
+     *  Defined at factory top-level (not inside any token-source function) so
+     *  the composer component and factory dispose() can both reach it, while
+     *  createSessionEventTokenSource()'s publish path closes over it. */
+    var _autoContinueViewListeners = new Set()
+    var _autoContinueViewLatest = null
+
+    /** Fan an auto-continue view out to every subscriber, keeping the last one
+     *  so a component that mounts between publishes still renders correctly. */
+    function _emitAutoContinueView(view) {
+      _autoContinueViewLatest = view
+      _autoContinueViewListeners.forEach(function (fn) {
+        try { fn(view) } catch (_) {}
+      })
+    }
+
+    /** Subscribe to auto-continue view publishes. The latest view (if any) is
+     *  replayed immediately, so the subscriber always has current state on
+     *  mount even when the source published before it subscribed. Returns an
+     *  unsubscribe function for useEffect cleanup. */
+    function _subscribeAutoContinueView(fn) {
+      _autoContinueViewListeners.add(fn)
+      if (_autoContinueViewLatest) { try { fn(_autoContinueViewLatest) } catch (_) {} }
+      return function () { _autoContinueViewListeners.delete(fn) }
+    }
 
     // ─────────────────────────────────────────────────────────────────────────
     // Persistent auto-continue indicator on the resident flash icon (§8).
@@ -824,34 +933,34 @@ var _PREFS_MAX_RETRIES = 8
     //                 restores green (armed) on click (explicit re-open).
     //   - stopped   → no effect, attributes removed
     //
-    // The mechanism stays additive and DOM-light: every auto-retry view
+    // The mechanism stays additive and DOM-light: every auto-continue view
     // publish mirrors the state onto document.documentElement as data
     // attributes + two CSS custom properties (attempt / ratio), and ONE
     // cross-plugin stylesheet (injected lazily, removal on dispose) turns
     // those into the glow on dsh-flash's button. The data layer stays pure; the
-    // UI layer installs its `notify` into _autoRetryStore at apply time.
-    var _autoRetryIndicatorStyle = null
+    // UI layer installs its `notify` into _autoContinueStore at apply time.
+    var _autoContinueIndicatorStyle = null
 
-    function _ensureAutoRetryIndicatorStyle() {
-      if (_autoRetryIndicatorStyle || typeof document === 'undefined' || !document.head) return
+    function _ensureAutoContinueIndicatorStyle() {
+      if (_autoContinueIndicatorStyle || typeof document === 'undefined' || !document.head) return
       try {
         var style = document.createElement('style')
-        style.id = 'ctx-mon-autoretry-indicator'
+        style.id = 'ctx-mon-autocontinue-indicator'
         style.textContent = [
           // Ring width scales with the attempt/retry ratio (inherited from <html>).
           '@keyframes ctxmon-glow-armed{0%,100%{box-shadow:0 0 0 2px rgba(47,158,68,.95),0 0 10px 2px rgba(47,158,68,.5)}50%{box-shadow:0 0 0 calc(3px + (var(--ctxmon-ratio,0)*5px)) rgba(47,158,68,.5),0 0 16px calc(2px + (var(--ctxmon-ratio,0)*6px)) rgba(47,158,68,.85)}}',
           '@keyframes ctxmon-glow-scheduled{0%,100%{box-shadow:0 0 0 2px rgba(232,89,12,.95),0 0 10px 2px rgba(232,89,12,.6)}50%{box-shadow:0 0 0 4px rgba(232,89,12,.5),0 0 18px 5px rgba(232,89,12,.9)}}',
           '@keyframes ctxmon-badge-pulse{0%,100%{opacity:1}50%{opacity:.65}}',
           // armed — steady green pulse
-          'html[data-ctx-mon-autoretry=armed] [data-dsh-flash-trigger]{' +
+          'html[data-ctx-mon-autocontinue=armed] [data-dsh-flash-trigger]{' +
             'animation:ctxmon-glow-armed 1.8s ease-in-out infinite !important;' +
           '}',
           // scheduled — faster orange flash (backoff/grace rhythm)
-          'html[data-ctx-mon-autoretry=scheduled] [data-dsh-flash-trigger]{' +
+          'html[data-ctx-mon-autocontinue=scheduled] [data-dsh-flash-trigger]{' +
             'animation:ctxmon-glow-scheduled 0.85s ease-in-out infinite !important;' +
           '}',
           // paused — solid red ring, no motion
-          'html[data-ctx-mon-autoretry=paused] [data-dsh-flash-trigger]{' +
+          'html[data-ctx-mon-autocontinue=paused] [data-dsh-flash-trigger]{' +
             'box-shadow:0 0 0 2px rgba(224,49,49,.9),0 0 10px 2px rgba(224,49,49,.5) !important;' +
             'animation:none !important;' +
           '}',
@@ -863,71 +972,88 @@ var _PREFS_MAX_RETRIES = 8
           // Numeric attempt badge (bottom-left pill) driven by a data attribute we
           // put on the button itself; it inherits the state color. Hidden by the
           // lack of the data attribute (stopped), so no matching element is shown.
-          'html[data-ctx-mon-autoretry] [data-dsh-flash-trigger][data-ctx-mon-autoretry-attempt]::after{' +
-            'content:attr(data-ctx-mon-autoretry-attempt);' +
+          'html[data-ctx-mon-autocontinue] [data-dsh-flash-trigger][data-ctx-mon-autocontinue-attempt]::after{' +
+            'content:attr(data-ctx-mon-autocontinue-attempt);' +
             'position:absolute;bottom:-5px;left:-5px;min-width:15px;height:15px;' +
             'padding:0 4px;border-radius:8px;font-size:10px;line-height:15px;' +
             'text-align:center;font-weight:700;color:#fff;' +
             'z-index:1;' +
           '}',
-          'html[data-ctx-mon-autoretry=armed] [data-dsh-flash-trigger][data-ctx-mon-autoretry-attempt]::after{background:rgba(47,158,68,1);}',
-          'html[data-ctx-mon-autoretry=scheduled] [data-dsh-flash-trigger][data-ctx-mon-autoretry-attempt]::after{background:rgba(232,89,12,1);animation:ctxmon-badge-pulse .9s ease-in-out infinite;}',
-          'html[data-ctx-mon-autoretry=paused] [data-dsh-flash-trigger][data-ctx-mon-autoretry-attempt]::after{background:rgba(224,49,49,1);}',
+          'html[data-ctx-mon-autocontinue=armed] [data-dsh-flash-trigger][data-ctx-mon-autocontinue-attempt]::after{background:rgba(47,158,68,1);}',
+          'html[data-ctx-mon-autocontinue=scheduled] [data-dsh-flash-trigger][data-ctx-mon-autocontinue-attempt]::after{background:rgba(232,89,12,1);animation:ctxmon-badge-pulse .9s ease-in-out infinite;}',
+          'html[data-ctx-mon-autocontinue=paused] [data-dsh-flash-trigger][data-ctx-mon-autocontinue-attempt]::after{background:rgba(224,49,49,1);}',
           // Re-arm chip pinned to the bottom-right corner of the icon, present
           // only while paused. It is a real (role=button) element so it carries
-          // a click handler (see _placeAutoRetryRearm) — pure CSS cannot host a
+          // a click handler (see _placeAutoContinueRearm) — pure CSS cannot host a
           // click, so the chip is injected/removed from JS on each publish.
-          'html[data-ctx-mon-autoretry=paused] [data-dsh-flash-trigger]{position:relative !important;overflow:visible !important;}',
-          'html[data-ctx-mon-autoretry=paused] [data-dsh-flash-trigger] [data-ctx-mon-rearm]{' +
+          'html[data-ctx-mon-autocontinue=paused] [data-dsh-flash-trigger]{position:relative !important;overflow:visible !important;}',
+          'html[data-ctx-mon-autocontinue=paused] [data-dsh-flash-trigger] [data-ctx-mon-rearm]{' +
             'position:absolute;right:-3px;bottom:-3px;min-width:16px;height:16px;box-sizing:border-box;' +
             'padding:0;border-radius:999px;background:rgba(224,49,49,1);color:#fff;' +
             'outline:none;font-size:10px;line-height:16px;text-align:center;cursor:pointer;' +
             'box-shadow:0 0 0 2px rgba(255,255,255,.9),0 0 6px 1px rgba(224,49,49,.55);' +
             'z-index:2;display:block;user-select:none;font-weight:900;' +
           '}',
-          'html[data-ctx-mon-autoretry=paused] [data-dsh-flash-trigger] [data-ctx-mon-rearm]:hover,' +
-          'html[data-ctx-mon-autoretry=paused] [data-dsh-flash-trigger] [data-ctx-mon-rearm]:focus{' +
+          'html[data-ctx-mon-autocontinue=paused] [data-dsh-flash-trigger] [data-ctx-mon-rearm]:hover,' +
+          'html[data-ctx-mon-autocontinue=paused] [data-dsh-flash-trigger] [data-ctx-mon-rearm]:focus{' +
             'background:rgba(47,158,68,1);box-shadow:0 0 0 2px rgba(255,255,255,.9),0 0 8px 2px rgba(47,158,68,.7);' +
           '}',
         ].join('\n')
         document.head.appendChild(style)
-        _autoRetryIndicatorStyle = style
+        _autoContinueIndicatorStyle = style
       } catch (e) {
-        console.error('[dsh-flash-ctx-mon] failed to inject auto-retry indicator style:', e)
+        console.error('[dsh-flash-ctx-mon] failed to inject auto-continue indicator style:', e)
       }
     }
 
-    /** Mirror an auto-retry view onto the <html> root so the cross-plugin
+    /** Mirror an auto-continue view onto the <html> root so the cross-plugin
      *  stylesheet can drive the flash icon. Also reaches into dsh-flash's own
      *  trigger button(s) to update the numeric attempt hint title, which is the
      *  lightest way to surface "2/10" without fighting dsh-flash's badge slot.
      *  No-op for non-armed/stopped states (clears everything). */
-    function _syncAutoRetryDomIndicator(view) {
+    function _syncAutoContinueDomIndicator(view) {
       if (typeof document === 'undefined' || !document.documentElement) return
+      // The 上下文监控 master switch doubles as the master gate for the
+      // resident auto-continue indicator: when the context monitor is OFF the
+      // indicator must stay retired even though the runner may keep publishing
+      // a live (armed/scheduled/paused) view. Live-read so switching the
+      // monitor off below clears at once and a later publish cannot repaint.
+      if (!_getMonitorOn('context')) {
+        _clearAutoContinueDomIndicator()
+        return
+      }
+      // Resident-indicator off is equivalent to stopped: don't mirror anything
+      // onto <html> / the flash trigger and clear whatever an earlier enable
+      // left in place (rearm chip, glow attr, badge, ratio). Live-read so a
+      // settings toggle applies retroactively on the next publish.
+      if (!_alertBool('autoContinueIndicatorRing')) {
+        _clearAutoContinueDomIndicator()
+        return
+      }
       var root = document.documentElement
       var state = view && view.state
       if (!state || state === 'stopped') {
-        _placeAutoRetryRearm(false)
-        root.removeAttribute('data-ctx-mon-autoretry')
-        root.removeAttribute('data-ctx-mon-autoretry-attempt')
+        _placeAutoContinueRearm(false)
+        root.removeAttribute('data-ctx-mon-autocontinue')
+        root.removeAttribute('data-ctx-mon-autocontinue-attempt')
         try { root.style.removeProperty('--ctxmon-ratio') } catch (_) {}
         try {
-          var dead = document.querySelectorAll('[data-ctx-mon-autoretry-attempt]')
+          var dead = document.querySelectorAll('[data-ctx-mon-autocontinue-attempt]')
           for (var d = 0; d < dead.length; d++) {
-            dead[d].removeAttribute('data-ctx-mon-autoretry-attempt')
+            dead[d].removeAttribute('data-ctx-mon-autocontinue-attempt')
             dead[d].removeAttribute('title')
           }
         } catch (_) {}
         return
       }
       if (state !== 'armed' && state !== 'scheduled' && state !== 'paused') return
-      _ensureAutoRetryIndicatorStyle()
-      root.setAttribute('data-ctx-mon-autoretry', state)
-      _placeAutoRetryRearm(state === 'paused')
+      _ensureAutoContinueIndicatorStyle()
+      root.setAttribute('data-ctx-mon-autocontinue', state)
+      _placeAutoContinueRearm(state === 'paused')
       var idx = (view && view.attemptIndex) || 0
       var max = (view && view.maxConsecutive) || 0
       var label = max > 0 ? (idx + '/' + max) : ('attempt ' + idx)
-      root.setAttribute('data-ctx-mon-autoretry-attempt', label)
+      root.setAttribute('data-ctx-mon-autocontinue-attempt', label)
       var ratio = max > 0 ? Math.min(1, idx / max) : 0
       try { root.style.setProperty('--ctxmon-ratio', String(ratio)) } catch (_) {}
       // Stamp the numeric readout onto dsh-flash's own trigger button(s) as a
@@ -935,10 +1061,10 @@ var _PREFS_MAX_RETRIES = 8
       // the title hint so hovering the glow explains it. Re-stamping is cheap.
       try {
         var btns = document.querySelectorAll('[data-dsh-flash-trigger]')
-        var suffix = t('autoRetryHint') || 'auto-continue active'
+        var suffix = t('autoContinueHint') || 'auto-continue active'
         var hint = suffix
         for (var i = 0; i < btns.length; i++) {
-          btns[i].setAttribute('data-ctx-mon-autoretry-attempt', label)
+          btns[i].setAttribute('data-ctx-mon-autocontinue-attempt', label)
           btns[i].setAttribute('title', hint)
         }
       } catch (_) {}
@@ -951,10 +1077,10 @@ var _PREFS_MAX_RETRIES = 8
      *  flips the ring back to green (armed). Pure CSS cannot host the click, so
      *  the chip — a real role=button element — is created/removed here on every
      *  publish, and removed again on dispose. */
-    function _placeAutoRetryRearm(paused) {
+    function _placeAutoContinueRearm(paused) {
       if (typeof document === 'undefined' || !document.querySelectorAll) return
       try {
-        function rearm() { try { _armAutoRetry(true) } catch (_) {} }
+        function rearm() { _rearmActiveRunner() }
         var hosts = document.querySelectorAll('[data-dsh-flash-trigger]')
         for (var i = 0; i < hosts.length; i++) {
           var host = hosts[i]
@@ -968,9 +1094,9 @@ var _PREFS_MAX_RETRIES = 8
           chip.setAttribute('data-ctx-mon-rearm', '1')
           chip.setAttribute('role', 'button')
           chip.setAttribute('tabindex', '0')
-          chip.setAttribute('aria-label', _alertStr('autoRetryRearmHint'))
+          chip.setAttribute('aria-label', _alertStr('autoContinueRearmHint'))
           chip.textContent = '↻'
-          chip.title = _alertStr('autoRetryRearmHint')
+          chip.title = _alertStr('autoContinueRearmHint')
           chip.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); rearm() })
           chip.addEventListener('keydown', function (ev) {
             if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); ev.stopPropagation(); rearm() }
@@ -981,22 +1107,22 @@ var _PREFS_MAX_RETRIES = 8
     }
 
     /** Remove the injected indicator stylesheet and all root-level marks. */
-    function _clearAutoRetryDomIndicator() {
-      _placeAutoRetryRearm(false)
-      if (_autoRetryIndicatorStyle) {
-        try { _autoRetryIndicatorStyle.remove() } catch (_) {}
-        _autoRetryIndicatorStyle = null
+    function _clearAutoContinueDomIndicator() {
+      _placeAutoContinueRearm(false)
+      if (_autoContinueIndicatorStyle) {
+        try { _autoContinueIndicatorStyle.remove() } catch (_) {}
+        _autoContinueIndicatorStyle = null
       }
       if (typeof document !== 'undefined' && document.documentElement) {
         var root = document.documentElement
-        root.removeAttribute('data-ctx-mon-autoretry')
-        root.removeAttribute('data-ctx-mon-autoretry-attempt')
+        root.removeAttribute('data-ctx-mon-autocontinue')
+        root.removeAttribute('data-ctx-mon-autocontinue-attempt')
         try { root.style.removeProperty('--ctxmon-ratio') } catch (_) {}
       }
       try {
-        var btns = document.querySelectorAll('[data-ctx-mon-autoretry-attempt]')
+        var btns = document.querySelectorAll('[data-ctx-mon-autocontinue-attempt]')
         for (var i = 0; i < btns.length; i++) {
-          btns[i].removeAttribute('data-ctx-mon-autoretry-attempt')
+          btns[i].removeAttribute('data-ctx-mon-autocontinue-attempt')
           btns[i].removeAttribute('title')
         }
       } catch (_) {}
@@ -1009,7 +1135,7 @@ var _PREFS_MAX_RETRIES = 8
      *  the trigger position changes (`applyTrigger()` unmounts + remounts the
      *  button). Because we stamp the `::after` badge as a data attribute on that
      *  element and pin the paused re-arm chip INSIDE it, a rebuild silently
-     *  drops both — and nothing re-publishes the auto-retry view, so the badge
+     *  drops both — and nothing re-publishes the auto-continue view, so the badge
      *  would stay gone until the next publish. This observer watches for that
      *  specific rebuild and re-runs the stamping with the latest view. */
     var _triggerRepaintObserver = null
@@ -1035,8 +1161,8 @@ var _PREFS_MAX_RETRIES = 8
       _triggerRepaintPending = false
       if (typeof document === 'undefined') return
       var src = _activeTokenSource
-      var view = (src && typeof src.getAutoRetryView === 'function') ? src.getAutoRetryView() : null
-      try { _syncAutoRetryDomIndicator(view) } catch (_) {}
+      var view = (src && typeof src.getAutoContinueView === 'function') ? src.getAutoContinueView() : null
+      try { _syncAutoContinueDomIndicator(view) } catch (_) {}
     }
 
     /** Start observing rebuilds of dsh-flash's trigger button(s). Idempotent —
@@ -1136,11 +1262,18 @@ var _PREFS_MAX_RETRIES = 8
     // exhausted), the runner records the exit and the alert provider surfaces it
     // ONCE as an info alert naming the reason. Also module scope so the
     // "don't nag again" cooldown survives a source stop/start cycle on re-bind.
-    var _autoRetryExitedPending = null
+    var _autoContinueExitedPending = null
+    /** LAST-OPENED BY CONTINUE WORD pending alert — the complement of the
+     *  exited alert above. When a human types a bare continue word and this
+     *  session "opened" auto-continue from it (see _autoArmOnContinue), the
+     *  runner records that OPEN here and the alert provider surfaces it ONCE
+     *  as an info toast naming the detected input and the opened budget state.
+     *  Also module scope so an open/arm survives a source stop/start cycle. */
+    var _autoContinueArmedPending = null
     /** last-alerted timestamp per sessionId, to stop re-nagging. */
-    var _autoRetryExitedAt = Object.create(null)
+    var _autoContinueExitedAt = Object.create(null)
     /** How long to wait before alerting again for the same session (ms). */
-    var AUTO_RETRY_EXIT_COOLDOWN_MS = 60000
+    var AUTO_CONTINUE_EXIT_COOLDOWN_MS = 60000
     /** Exit reasons that warrant a user-facing info alert. Anything else
      *  (internal stand-downs — no session; a manual "stop" which is an obvious
      *  user-initiated action) carries no informative value and stays silent. A
@@ -1151,7 +1284,7 @@ var _PREFS_MAX_RETRIES = 8
      *  completion — the first two leave auto-continue without the user acting
      *  and the last visibly pauses this session, so a toast naming the cause is
      *  genuinely useful. */
-    var AUTO_RETRY_EXIT_REASONS = ['budget', 'prompt-failed', 'settled']
+    var AUTO_CONTINUE_EXIT_REASONS = ['budget', 'prompt-failed', 'settled']
 
     // ─────────────────────────────────────────────────────────────────────────
     // "Turn-ending judgement" info alert (session-event → provider channel).
@@ -1169,7 +1302,7 @@ var _PREFS_MAX_RETRIES = 8
     /**
      * Classify how a settled turn ended, purely from its `turn/end` reason and
      * the assistant tail text. Mirrors the reason taxonomy already used by the
-     * auto-retry primitives (`isRetryableEnd` / `isHandoffStub` /
+     * auto-continue primitives (`isRetryableEnd` / `isHandoffStub` /
      * `textHasQuestionMark`) so the two surfaces agree on terminology.
      * Returns a verdict record or null (nothing informative to report).
      */
@@ -1252,11 +1385,11 @@ var _PREFS_MAX_RETRIES = 8
       // ─────────────────────────────────────────────────────────────────────
       // Auto-retry / auto-continue runner state (§6 of the design).
       //
-      // The stateful AutoRetryRunner is composed INLINE against this token
+      // The stateful AutoContinueRunner is composed INLINE against this token
       // source so it can reuse _sessions/_sessionId/_ctx and call
       // `session.prompt(...)` directly. State is isolated per session id; the
       // persistent overlay drives it through the methods exposed on the
-      // returned object (armAutoRetry / disarmAutoRetry / getAutoRetryView).
+      // returned object (armAutoContinue / disarmAutoContinue / getAutoContinueView).
       var _retryBySession = Object.create(null)  // sessionId -> runner record
       var _retryRequestIdCache = new Map()       // per-session attempt keys -> requestIds (idempotent re-send)
       var _retryTimer = null                     // single emission timer (one-at-a-time guard)
@@ -1275,37 +1408,50 @@ var _PREFS_MAX_RETRIES = 8
       // A `false` (disarmed) and a missing entry are semantically identical
       // (both mean "do not auto-arm"), so disarm DROPS the key instead of
       // keeping a stale entry — archived/closed sessions never accumulate.
+      // Storage-compat: pre-0.3.0 builds persisted the map under the old
+      // "autoretry-sessions" key. _readAutoContinuePref falls back to that key
+      // and migrates it to the new key on first read, so sessions a user last
+      // left ARMED before the rename still re-arm (no silent state loss).
+      var AUTOCONTINUE_LEGACY_SESSION_KEY = 'dsh-flash-ctx-mon:autoretry-sessions'
       /** Symmetric read of the persisted per-session map. Returns the parsed
        *  map (possibly empty) when a value is stored, or null when the key is
        *  missing or not valid JSON — callers treat that as "nothing persisted"
        *  and fall back to the default (not armed). */
-      function _readAutoRetryPref() {
+      function _readAutoContinuePref() {
         try {
-          var raw = localStorage.getItem(AUTORETRY_SESSION_KEY)
+          var raw = localStorage.getItem(AUTOCONTINUE_SESSION_KEY)
+          if (raw == null) raw = localStorage.getItem(AUTOCONTINUE_LEGACY_SESSION_KEY)
           if (raw == null) return null
           var parsed = JSON.parse(raw)
-          return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            ? parsed
-            : null
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+          // migrate legacy key forward once so later writes/reads use new key only
+          if (localStorage.getItem(AUTOCONTINUE_SESSION_KEY) == null) {
+            localStorage.setItem(AUTOCONTINUE_SESSION_KEY, JSON.stringify(parsed))
+            localStorage.removeItem(AUTOCONTINUE_LEGACY_SESSION_KEY)
+          }
+          return parsed
         } catch (_) {
           return null
         }
       }
-      function _writeAutoRetryPref(sessionId, armed) {
+      function _writeAutoContinuePref(sessionId, armed) {
         try {
-          const next = applyAutoRetryPref(_readAutoRetryPref(), sessionId, armed)
+          const next = applyAutoContinuePref(_readAutoContinuePref(), sessionId, armed)
           if (next) {
-            localStorage.setItem(AUTORETRY_SESSION_KEY, JSON.stringify(next))
+            localStorage.setItem(AUTOCONTINUE_SESSION_KEY, JSON.stringify(next))
           } else {
-            localStorage.removeItem(AUTORETRY_SESSION_KEY)
+            localStorage.removeItem(AUTOCONTINUE_SESSION_KEY)
           }
         } catch (_) {}
+        // Drop the armed-session list cache so the settings panel reflects this
+        // write immediately instead of after its short TTL.
+        if (_armedListCache) _armedListCache.at = 0
       }
       /** Whether a session should be re-armed on bind: true only if the user
        *  last left it armed (an explicit stored "true"). Missing entry and a
        *  stored "false" both mean don't auto-arm. */
-      function _wasAutoRetryArmed(sessionId) {
-        return isPersistenceArmed(_readAutoRetryPref(), sessionId)
+      function _wasAutoContinueArmed(sessionId) {
+        return isPersistenceArmed(_readAutoContinuePref(), sessionId)
       }
 
       // ─────────────────────────────────────────────────────────────────────
@@ -1322,12 +1468,12 @@ var _PREFS_MAX_RETRIES = 8
       // stays thin and directly unit-tested.
       var _openTurnLedger = makeLedger()
 
-      // ─ AutoRetryRunner — the inline stateful core (§6 of the design) ──────
-      // All decisions are delegated to the pure helpers in ./auto-retry.js so
+      // ─ AutoContinueRunner — the inline stateful core (§6 of the design) ──────
+      // All decisions are delegated to the pure helpers in ./auto-continue.js so
       // this block stays thin and testable. The record for the active session
       // lives in _retryBySession; every transition writes it back through the
       // pure state constructors, then republishes a snapshot to the module-
-      // level _autoRetryStore bridge (created by the UI layer) so the overlay
+      // level _autoContinueStore bridge (created by the UI layer) so the overlay
       // never needs to know about timers.
 
       function _retryTimersClear() {
@@ -1335,7 +1481,7 @@ var _PREFS_MAX_RETRIES = 8
       }
 
       /** The runner record for the currently bound session, if any. */
-      function _activeAutoRetryRecord() {
+      function _activeAutoContinueRecord() {
         if (!_sessionId) return null
         return _retryBySession[_sessionId] || null
       }
@@ -1360,7 +1506,14 @@ var _PREFS_MAX_RETRIES = 8
           for (var i = 0; i < rows.length; i++) {
             var row = rows[i]
             if (!row) continue
-            var id = row.id
+            // The host's `remote.session.list()` rows are `SessionSummary`,
+            // whose primary key is the TOP-LEVEL `sessionId` field (there is
+            // no `row.id` and no `row.header.cwd`): key the cache by the real
+            // session id so `_sessionWorkspace(_sessionId)` (used by the
+            // "exited auto-continue" and "turn-ending judgement" alerts) can
+            // actually hit a row. Falling back to `row.id`/`row.header.cwd`
+            // keeps any other host shape working.
+            var id = (typeof row.sessionId === 'string' && row.sessionId) ? row.sessionId : row.id
             var cwd = null
             if (row.header && typeof row.header.cwd === 'string') cwd = row.header.cwd
             else if (typeof row.cwd === 'string') cwd = row.cwd
@@ -1407,21 +1560,42 @@ var _PREFS_MAX_RETRIES = 8
         return null
       }
 
+      /** Tri-state "does this session still exist?" — `true` / `false` when the
+       *  sessions controller has a loaded snapshot to answer with, `null` when
+       *  it has none (cold start, list not fetched yet). Callers must treat
+       *  `null` as unknown and never as "gone": the snapshot can be a page of
+       *  recent sessions, so an absent row alone is not proof enough to drop a
+       *  persisted armed key automatically — the panel only flags it and lets
+       *  the user clean up explicitly. */
+      function _sessionExists(sessionId) {
+        if (!sessionId) return null
+        try {
+          var snap = _sessions && _sessions.list && typeof _sessions.list.getSnapshot === 'function' ? _sessions.list.getSnapshot() : null
+          var byId = snap && snap.byId
+          if (!byId || typeof byId !== 'object') return null
+          if (Object.prototype.hasOwnProperty.call(byId, sessionId)) return true
+          for (var k in byId) {
+            if (Object.prototype.hasOwnProperty.call(byId, k)) return false
+          }
+          return null // empty snapshot == not loaded yet
+        } catch (_) { return null }
+      }
+
       /** Record that the bound session just left active auto-continue, so the
        *  alert provider can surface ONE info toast naming the reason. Only the
-       *  reasons in AUTO_RETRY_EXIT_REASONS alert (budget exhaustion — paused
+       *  reasons in AUTO_CONTINUE_EXIT_REASONS alert (budget exhaustion — paused
        *  with no user action; prompt-failed — a rejected auto-continue that the
        *  user never saw; a manual stop is self-evident); per-session cooldown
        *  (mirrors the continue-offer) stops rapid re-entry/exits from spamming. */
-      function _noteAutoRetryExit(reason) {
-        if (AUTO_RETRY_EXIT_REASONS.indexOf(reason) < 0) return
+      function _noteAutoContinueExit(reason) {
+        if (AUTO_CONTINUE_EXIT_REASONS.indexOf(reason) < 0) return
         var sid = _sessionId
         if (!sid) return
         var now = Date.now()
-        var last = _autoRetryExitedAt[sid]
-        if (typeof last === 'number' && now - last < AUTO_RETRY_EXIT_COOLDOWN_MS) return
-        _autoRetryExitedAt[sid] = now
-        _autoRetryExitedPending = {
+        var last = _autoContinueExitedAt[sid]
+        if (typeof last === 'number' && now - last < AUTO_CONTINUE_EXIT_COOLDOWN_MS) return
+        _autoContinueExitedAt[sid] = now
+        _autoContinueExitedPending = {
           sessionId: sid,
           reason: reason,
           at: now,
@@ -1434,10 +1608,13 @@ var _PREFS_MAX_RETRIES = 8
        *  session's consecutive budget. Used on genuine human input (§5.5),
        *  on non-retryable turn/end, on a manual disarm, and on a
        *  host-rejected auto-continue prompt. Budget exhaustion and a rejected
-       *  prompt surface a visible info alert (via _noteAutoRetryExit in
+       *  prompt surface a visible info alert (via _noteAutoContinueExit in
        *  _handleTurnEnd / _failAutoContinuePrompt); a manual disarm, being an
-       *  explicit user action, is not re-announced. */
-      function _disarmAutoRetry(reason) {
+       *  explicit user action, is not re-announced. Passing `silent` (true)
+       *  suppresses the exit alert too — used for a routine settled turn/end,
+       *  which disarms the guard but is not something the user needs to be
+       *  alerted about ("不发退出告警": disengage quietly, no banner). */
+      function _disarmAutoContinue(reason, silent) {
         _retryTimersClear()
         if (_sessionId && _retryBySession[_sessionId]) {
           var rec = _retryBySession[_sessionId]
@@ -1448,10 +1625,10 @@ var _PREFS_MAX_RETRIES = 8
           // for this session so a later bind does not unexpectedly re-arm it —
           // a dropped key and a stored `false` are equivalent (both "don't
           // auto-arm"), but dropping keeps archived sessions from accumulating.
-          _writeAutoRetryPref(_sessionId, false)
-          if (wasActive) _noteAutoRetryExit(reason)
+          _writeAutoContinuePref(_sessionId, false)
+          if (wasActive && !silent) _noteAutoContinueExit(reason)
         }
-        _publishAutoRetryView()
+        _publishAutoContinueView()
       }
 
       /** Warm-arm the guard for the current session with a fresh budget.
@@ -1465,7 +1642,7 @@ var _PREFS_MAX_RETRIES = 8
        *  choice restore) call WITHOUT force so they never resurrect a parked
        *  session on their own — the budget-pause safety gate stays closed
        *  until the user explicitly opts back in. */
-      function _armAutoRetry(force) {
+      function _armAutoContinue(force) {
         if (!_sessionId) {
           // A manual arm must never SILENTLY no-op just because the runner
           // lost its session binding — the most common cause of the quick
@@ -1484,14 +1661,14 @@ var _PREFS_MAX_RETRIES = 8
             _bindToSession()
           } else {
             console.warn('[dsh-flash-ctx-mon] auto-continue arm skipped: no bound/open session in the UI')
-            _publishAutoRetryView()
+            _publishAutoContinueView()
             return
           }
         }
-        var rec = _activeAutoRetryRecord()
+        var rec = _activeAutoContinueRecord()
         var now = Date.now()
         if (!rec || !rec.armed) {
-          var budget = _alertPref('autoRetryMaxConsecutive')
+          var budget = _alertPref('autoContinueMaxConsecutive')
           _retryBySession[_sessionId] = armState(
             makeDisarmedState(),
             _sessionId,
@@ -1502,7 +1679,7 @@ var _PREFS_MAX_RETRIES = 8
           // User explicitly re-opened a budget-parked session: reset the budget
           // and clear paused so it can run the consecutive limit again. Backoff
           // level is dropped so the next continue starts from the grace delay.
-          var fresh = _alertPref('autoRetryMaxConsecutive')
+          var fresh = _alertPref('autoContinueMaxConsecutive')
           _retryBySession[_sessionId] = armState(
             Object.assign({}, rec, {
               paused: false,
@@ -1521,8 +1698,20 @@ var _PREFS_MAX_RETRIES = 8
         }
         // Persist the choice: this session is now armed, so switching away
         // then back (or reloading) must restore it instead of resetting it.
-        _writeAutoRetryPref(_sessionId, true)
-        _publishAutoRetryView()
+        _writeAutoContinuePref(_sessionId, true)
+        _publishAutoContinueView()
+        // Arm-time kick: when the host already reports a FAILED last turn and the
+        // session is idle there is nothing left to wait for, so schedule the
+        // continue right away instead of requiring yet another turn/end. Without
+        // that evidence we stay purely event-driven and never send blindly.
+        try {
+          var armedNow = _activeAutoContinueRecord()
+          if (!armedNow || !armedNow.armed || armedNow.paused || armedNow.pending) return
+          var snap = _readAutoContinueSnapshot()
+          if (!snap || snap.running === true || snap.lastAgentError == null) return
+          _retryBySession[_sessionId] = Object.assign({}, armedNow, { postEndAtMs: Date.now() })
+          _scheduleAutoContinueEmit()
+        } catch (_) {}
       }
 
       /** First text fragment of a content entry (may be an array of blocks or
@@ -1568,28 +1757,61 @@ var _PREFS_MAX_RETRIES = 8
         return null
       }
 
-      /** §9.4 guard: only emit "继续" when the bound session is genuinely
-       *  running with an unfinished turn. Reads the live run state through the
-       *  client sessions service — `binding.session.getSnapshot()` returns the
-       *  max-type mirror `SessionSnapshot` whose `running` / `openState` /
-       *  `pendingSubmissions` / `awaitingFirstTurn` are all readable synchronously.
-       *  Strict mode (user-adjudicated 2026-11-20): running must be true AND one
-       *  of the unfinished-turn signals must hold (pending submission echo present,
-       *  first turn still awaited, or the history window still open). When the run
-       *  state cannot be read at all we conservatively block rather than blindly
-       *  resend a continue — there is no provable unfinished turn to continue.
-       *  Skipping here must NOT disarm: the caller keeps the guard armed so a
-       *  later retryable turn/end resumes auto-continue normally. */
-      function _autoRetryGuardAllowsEmit() {
-        var snap = null
+      /** Read the bound session's live run-state mirror, or null when the
+       *  sessions service cannot expose one. */
+      function _readAutoContinueSnapshot() {
         try {
           var binding = _sessions && _sessions.binding && _sessions.binding(_sessionId)
           if (binding && binding.session && typeof binding.session.getSnapshot === 'function') {
-            snap = binding.session.getSnapshot()
-          } else if (_sessions && _sessions.sessions && _sessions.sessions[_sessionId] && typeof _sessions.sessions[_sessionId].getSnapshot === 'function') {
-            snap = _sessions.sessions[_sessionId].getSnapshot()
+            return binding.session.getSnapshot()
           }
-        } catch (_) { snap = null }
+          if (_sessions && _sessions.sessions && _sessions.sessions[_sessionId]
+            && typeof _sessions.sessions[_sessionId].getSnapshot === 'function') {
+            return _sessions.sessions[_sessionId].getSnapshot()
+          }
+        } catch (_) {}
+        return null
+      }
+
+      /** How long after a live retryable turn/end a scheduled emission stays
+       *  valid. The host clears its `running` bit the moment the turn ends, so
+       *  the emission necessarily fires while the session reads as idle; this
+       *  window only bounds how stale that turn/end may be. */
+      function _autoContinuePostEndWindowMs() {
+        var grace = _alertPref('autoContinueGraceMs')
+        var backoff = _alertPref('autoContinueMaxBackoffMs')
+        var g = typeof grace === 'number' && grace > 0 ? grace : 5000
+        var b = typeof backoff === 'number' && backoff > 0 ? backoff : 300000
+        return g + b + 5000
+      }
+
+      /** §9.4 guard: emit "继续" only when the bound session genuinely has an
+       *  unfinished turn to continue. The run state is read through the client
+       *  sessions service — `binding.session.getSnapshot()` returns the max-type
+       *  mirror `SessionSnapshot` whose `running` / `openState` /
+       *  `pendingSubmissions` / `awaitingFirstTurn` are readable synchronously.
+       *
+       *  Two shapes count as "unfinished":
+       *
+       *  1. LIVE — the session is running right now and carries an unfinished
+       *     signal (pending submission echo, first turn awaited, window open).
+       *  2. POST-END — THIS runner scheduled the emission from a real retryable
+       *     `turn/end` moments ago. That same event is what flips the host's
+       *     `running` bit to false, so a bare `running === true` requirement
+       *     made the guard unsatisfiable: every scheduled emission was skipped,
+       *     silently and without spending budget (`_autoContinueEntry` returns
+       *     before the send), so an armed session could never actually
+       *     continue. The scheduler's own pending record is the proof that a
+       *     live turn ended unfinished, so it is honoured for one emission.
+       *     The arm-time kick stamps the same field for a session whose host
+       *     already reports `lastAgentError` with nothing running, so that
+       *     one-shot catch-up passes through the same gate.
+       *
+       *  An unreadable run state still blocks conservatively — with no provable
+       *  unfinished turn there is nothing to continue. Skipping must NOT disarm:
+       *  the caller keeps the guard armed so a later turn/end resumes normally. */
+      function _autoContinueGuardAllowsEmit() {
+        var snap = _readAutoContinueSnapshot()
         if (!snap) {
           if (_sessions && _sessionId) {
             console.warn('[dsh-flash-ctx-mon] auto-continue guard: cannot read run state for ' + _sessionId + ' — skipping emission, guard stays armed')
@@ -1599,41 +1821,56 @@ var _PREFS_MAX_RETRIES = 8
         var running = snap.running === true
         var pending = Array.isArray(snap.pendingSubmissions) && snap.pendingSubmissions.length > 0
         var unfinished = pending || snap.awaitingFirstTurn === true || snap.openState === 'open'
-        return running && unfinished
+        if (running && unfinished) return true
+        // POST-END: a scheduled emission created by a live retryable turn/end.
+        var scheduled = _activeAutoContinueRecord()
+        if (allowsPostEndEmit(scheduled, Date.now(), _autoContinuePostEndWindowMs())) return true
+        return false
       }
 
       /** Cont-safe one-at-a-time dispatch of the auto-continue. Runs on the
        *  guarded emitter; everything is best-effort and never rethrows. */
       function _autoContinueEntry() {
         _retryTimer = null
-        var rec = _activeAutoRetryRecord()
+        var rec = _activeAutoContinueRecord()
         if (!rec || !rec.armed || rec.paused || !(rec.remaining > 0)) return
         var session = _resolveAutoSession()
         if (!session) {
           // Cannot reach a session: silently stand down rather than spin.
           console.warn('[dsh-flash-ctx-mon] auto-continue: no prompt-capable session for ' + _sessionId + ' — disarming')
-          _disarmAutoRetry('internal')
+          _disarmAutoContinue('internal')
           return
         }
         // §9.4 guard: only continue when the bound session is genuinely running
         // with an unfinished turn. A no-hit skips this emission while keeping the
         // guard armed — do NOT disarm, do NOT spend the continuation budget, do not
         // raise an exit alert (a later retryable turn/end resumes auto-continue).
-        if (!_autoRetryGuardAllowsEmit()) {
-          _publishAutoRetryView()
+        if (!_autoContinueGuardAllowsEmit()) {
+          // Nothing provable to continue: the timer that brought us here is
+          // already consumed, so leaving pending/nextEmitAtMs set would show a
+          // phantom "scheduled" state with no timer behind it. Fall back to a
+          // plain "armed" so the indicator never promises a send that is not
+          // going to happen. postEndAtMs is kept: the next retryable turn/end
+          // (or an explicit re-arm) may still ride the same window.
+          var staleRec = _activeAutoContinueRecord()
+          if (staleRec && staleRec.armed && !staleRec.paused) {
+            staleRec.pending = false
+            staleRec.nextEmitAtMs = null
+          }
+          _publishAutoContinueView()
           return
         }
         var now = Date.now()
         // The sent text is read live from prefs so what is echoed back and
         // what the self-echo detector expects always agree (§5.4).
-        var continueText = _alertStr('autoRetryContinueText')
-        if (!continueText) { _disarmAutoRetry('internal'); return }
+        var continueText = _alertStr('autoContinueText')
+        if (!continueText) { _disarmAutoContinue('internal'); return }
         var attemptSeq = rec.maxConsecutive - rec.remaining + 1
         var requestId = requestIdForAttempt(
           _retryRequestIdCache,
           retryAttemptKey(_sessionId, attemptSeq),
           function () {
-            return 'auto-retry-' + _sessionId + '-' + attemptSeq + '-' + String(now)
+            return 'auto-continue-' + _sessionId + '-' + attemptSeq + '-' + String(now)
           },
         )
         var emitted = false
@@ -1698,12 +1935,15 @@ var _PREFS_MAX_RETRIES = 8
         rec.lastSendAt = now
         rec.echoedAt = null
         // Spend one slot, raise the backoff level and open the cooldown.
-        var next = consumeContinuation(rec, now, _alertPref('autoRetryCooldownMs'))
+        var next = consumeContinuation(rec, now, _alertPref('autoContinueCooldownMs'))
         next.pending = false
         next.nextEmitAtMs = null
+        // One emission per live turn/end: the stamp must not leak into the next
+        // scheduled attempt (a new retryable end stamps its own).
+        next.postEndAtMs = null
         _retryBySession[_sessionId] = next
-        _publishAutoRetryView()
-        if (!emitted) _disarmAutoRetry('internal')
+        _publishAutoContinueView()
+        if (!emitted) _disarmAutoContinue('internal')
       }
 
       /** Async stand-down when the host rejects an auto-continue prompt. The
@@ -1718,10 +1958,10 @@ var _PREFS_MAX_RETRIES = 8
        *  superseded attempt cannot kill a newer scheduled emission. */
       function _failAutoContinuePrompt(requestId, detail) {
         try {
-          var rec = _activeAutoRetryRecord()
+          var rec = _activeAutoContinueRecord()
           if (!rec || !rec.armed || rec.lastRequestId !== requestId) return
-          _disarmAutoRetry('prompt-failed')
-          if (detail && _autoRetryExitedPending) _autoRetryExitedPending.detail = detail
+          _disarmAutoContinue('prompt-failed')
+          if (detail && _autoContinueExitedPending) _autoContinueExitedPending.detail = detail
         } catch (_) {}
       }
 
@@ -1729,9 +1969,9 @@ var _PREFS_MAX_RETRIES = 8
        *  purely derived from the record's level; the one-at-a-time timer
        *  guard means a second retryable end while already scheduled just
        *  reschedules (cooldown exempt), it can never queue emissions. */
-      function _scheduleAutoRetryEmit() {
+      function _scheduleAutoContinueEmit() {
         _retryTimersClear()
-        var rec = _activeAutoRetryRecord()
+        var rec = _activeAutoContinueRecord()
         if (!rec || !rec.armed || rec.paused) return
         var now = Date.now()
         if (inCooldown(rec.cooldownUntil, now)) {
@@ -1739,34 +1979,43 @@ var _PREFS_MAX_RETRIES = 8
           // end will re-arm the schedule once the window clears.
           rec.pending = false
           rec.nextEmitAtMs = null
-          _publishAutoRetryView()
+          _publishAutoContinueView()
           return
         }
         var delay = backoffDelayMs(
-          _alertPref('autoRetryGraceMs'),
+          _alertPref('autoContinueGraceMs'),
           rec.backoffLevel,
-          _alertPref('autoRetryMaxBackoffMs'),
+          _alertPref('autoContinueMaxBackoffMs'),
         )
         rec.pending = true
         rec.nextEmitAtMs = now + delay
         _retryTimer = setTimeout(function () { _autoContinueEntry() }, Math.max(0, delay))
-        _publishAutoRetryView()
+        _publishAutoContinueView()
       }
 
       /** turn/end hook: a retryable end (error / interrupted / max-tokens, or a
        *  handoff-stub tail "让我 / 让我来 / let me …" with nothing after it,
        *  §5.1 + handoff-stub fallback) arms the guard and schedules a continue.
-       *  Product decision (restored 2026-11-20, reversing 2026-11-14): a NORMAL
-       *  settled completion IS again a stand-down exit condition. If the guard
-       *  is already armed (and not frozen) the settled turn disarms it, so the
-       *  session's auto-continue pauses until the user re-opens it, and an exit
-       *  alert names that the current session paused its auto-continue. An
-       *  UNARMED session's normal completion stays unarmed: a plain finished
-       *  turn is never passively armed (the user still opts in by typing a
-       *  continue word, or by a retryable failure). A question-ending (the model
-       *  asked something) keeps the guard armed and only skips this turn's
-       *  auto-continue while it waits for the user's answer (§5.6). */
+       *  Product decision (2026-11-27, reversing 2026-11-20): a NORMAL settled
+       *  completion still stands the auto-continue guard down (it disarms the
+       *  session), but it is a routine end and is NOT re-announced: the exit
+       *  alert is suppressed for the `'settled'` reason ("不发退出告警"). Any
+       *  already-armed-and-not-frozen guard is silently disarmed so the
+       *  session's auto-continue pauses until the user re-opens it. An UNARMED
+       *  session's normal completion stays unarmed: a plain finished turn is
+       *  never passively armed (the user still opts in by typing a
+       *  continue word, or by a retryable failure). A question-ending (the
+       *  model asked something) keeps the guard armed and only skips this
+       *  turn's auto-continue while it waits for the user's answer (§5.6). */
       function _handleTurnEnd(reason) {
+        // Returns whether THIS live turn-ending RESET the auto-continue
+        // consecutive counter — i.e. it either freshly (re)seeded the budget
+        // (a retryable end that found the guard idle) or stood the whole run
+        // down (a normal settled completion). A turn that merely continues the
+        // SAME running budget (an already-armed retryable end scheduling the
+        // next retry) or waits for an answer without touching the counter
+        // returns FALSE. The caller uses this to gate the "本轮对话判定" toast so
+        // it only appears when the counter is actually judged to need reset.
         try {
           var turnRetryable = isRetryableEnd(reason) || isHandoffStub(_lastAssistantText)
           // The model's last output asks a question → this turn ends by handing
@@ -1774,51 +2023,84 @@ var _PREFS_MAX_RETRIES = 8
           // and wait for their feedback; the guard stays armed so a later
           // turn/end resumes auto-continue normally (§5.6 "question ending").
           var mustWaitForAnswer = textHasQuestionMark(_lastAssistantText)
+          // reset — did this turn-ending change the consecutive counter by
+          // seeding a fresh budget or standing the whole run down?
+          var reset = false
           if (turnRetryable) {
-            _armAutoRetry()
+            // A retryable end only RESETS the counter when it finds the guard
+            // idle — then _armAutoContinue seeds a fresh budget. If the guard
+            // was already armed this is just the next step of the SAME run, so
+            // remaining keeps counting down and the counter is unchanged.
+            var before = _activeAutoContinueRecord()
+            var beforeArmed = !!(before && before.armed)
+            _armAutoContinue()
+            if (!beforeArmed) reset = true
+            // Stamp the live turn/end that justifies the coming emission. The
+            // guard needs it: by the time the grace timer fires the host has
+            // already cleared `running`, so without this evidence every
+            // scheduled continue was silently skipped forever.
+            var justArmed = _activeAutoContinueRecord()
+            if (justArmed && justArmed.armed) {
+              _retryBySession[_sessionId] = Object.assign({}, justArmed, {
+                postEndAtMs: Date.now(),
+              })
+            }
+            // Fall through to the shared gate below exactly as before: even a
+            // fresh arm skips the emission when this turn also ends with a
+            // question (stays armed, no scheduling) — only the reset flag rides
+            // along so the caller stays quiet unless the counter really reset.
           } else if (mustWaitForAnswer) {
             // Question ending: keep the guard armed and let the shared gate
             // below skip the emission this turn (frozen budgets stay frozen).
-            var qrec = _activeAutoRetryRecord()
-            if (!qrec || !qrec.armed) return
+            var qrec = _activeAutoContinueRecord()
+            if (!qrec || !qrec.armed) return false
+            return false
           } else {
-            // Normal settled completion (no question): stand the guard down.
-            // A settled turn pauses this session's auto-continue until the user
-            // re-opens it; an armed guard is disarmed here, alerting once with
-            // the reason. Never passively arms an unarmed session.
-            var prearmed = _activeAutoRetryRecord()
+            // Normal settled completion (no question): stand the guard down as
+            // before, but per product direction DO NOT emit the exit alert for
+            // a settled turn ("不发退出告警"). A settled turn is a routine end,
+            // not something the user needs to be told auto-continue stopped
+            // about — only retryable-failure budget exhaustion / rejected
+            // prompts re-announce. Never passively arms an unarmed session.
+            // Standing an ACTIVE run down zeroes the consecutive counter, so
+            // report the reset so the "本轮对话判定" toast can be shown. When the
+            // guard was never armed there is no counter to reset — stay quiet.
+            var prearmed = _activeAutoContinueRecord()
             if (prearmed && prearmed.armed && !prearmed.paused) {
-              _disarmAutoRetry('settled')
-            } else {
-              _publishAutoRetryView()
+              _disarmAutoContinue('settled', true) // second arg `true` = silent
+              return true
             }
-            return
+            _publishAutoContinueView()
+            return false
           }
-          var rec = _activeAutoRetryRecord()
-          if (!rec || !rec.armed || rec.paused) return
+          var rec = _activeAutoContinueRecord()
+          if (!rec || !rec.armed || rec.paused) return reset
           if (rec.remaining <= 0) {
             // Budget exhausted: freeze at "paused" until a human takes over.
             // From the user's viewpoint auto-continue has stood down, so alert
-            // once (cooldown-gated) with the budget reason.
+            // once (cooldown-gated) with the budget reason. The counter was
+            // already spent, so this turn does not itself reset it.
             if (!rec.paused) {
               _retryBySession[_sessionId] = Object.assign({}, rec, { paused: true, pending: false, nextEmitAtMs: null })
               _retryTimersClear()
-              _noteAutoRetryExit('budget')
+              _noteAutoContinueExit('budget')
             }
-            _publishAutoRetryView()
-            return
+            _publishAutoContinueView()
+            return false
           }
           if (mustWaitForAnswer) {
             // Last output asks a question — do not auto-send "继续"; the user is
             // expected to answer. Keep the guard armed and just re-frame the
             // view so no emission is scheduled for this turn.
-            _publishAutoRetryView()
-            return
+            _publishAutoContinueView()
+            return reset
           }
-          _scheduleAutoRetryEmit()
+          _scheduleAutoContinueEmit()
+          return reset
         } catch (e) {
           // Non-fatal: a throwing runner must never break the event loop.
           console.warn('[dsh-flash-ctx-mon] _handleTurnEnd error:', e)
+          return false
         }
       }
 
@@ -1828,16 +2110,16 @@ var _PREFS_MAX_RETRIES = 8
        *  does NOT stand the guard down: a human steering the conversation keeps
        *  auto-continue armed so a later retryable end still auto-continues. The
        *  guard only stands down on its own (turn settles, budget exhausts) or
-       *  by an explicit "stop". */
+       *  by an explicit "stop"; a settled turn disarms silently (no exit alert). */
       function _handleUserMessage(entry, time) {
         try {
-          var rec = _activeAutoRetryRecord()
+          var rec = _activeAutoContinueRecord()
           if (!rec || !rec.armed) return
           var matched = isSelfEcho(
             entry,
             rec.lastRequestId,
-            _alertStr('autoRetryContinueText'),
-            _alertPref('autoRetryEchoWindowMs'),
+            _alertStr('autoContinueText'),
+            _alertPref('autoContinueEchoWindowMs'),
             rec.lastSendAt,
             time,
           )
@@ -1855,27 +2137,71 @@ var _PREFS_MAX_RETRIES = 8
         }
       }
 
+      var _armedListCache = { at: 0, sid: null, list: null }
+
+      /** Every session whose persisted auto-continue pref is still armed, as
+       *  `{ sessionId, title, current, missing }`, current first.
+       *
+       *  The runner is single-slot by construction (one bound `_sessionId`, one
+       *  record, one timer), but the PERSISTED map keeps one key per session the
+       *  user ever armed — so this is the only place that can show the whole
+       *  picture instead of the bound session alone. Belongs in the settings
+       *  panel, not on the composer chip: the chip reports one session's state,
+       *  this reports the inventory.
+       *
+       *  `missing` is true only when the sessions controller positively says the
+       *  session is gone (see `_sessionExists`) — the persisted key is NOT
+       *  dropped here; the panel renders those rows muted and offers an explicit
+       *  "clean up" action, because the snapshot may simply not have loaded.
+       *
+       *  Cached for 1s because the panel ticks once per second and parsing
+       *  localStorage on every render is not free; the cache is keyed by the
+       *  bound session (so switching sessions cannot show a stale "current") and
+       *  is invalidated by `_writeAutoContinuePref`. */
+      function _listArmedSessions() {
+        var now = Date.now()
+        var sid = _sessionId || null
+        if (_armedListCache && _armedListCache.sid === sid
+          && _armedListCache.list && now - _armedListCache.at < 1000) {
+          return _armedListCache.list
+        }
+        var list = []
+        try {
+          var ids = armedSessionIds(_readAutoContinuePref(), sid)
+          for (var i = 0; i < ids.length; i++) {
+            list.push({
+              sessionId: ids[i],
+              title: _sessionDisplayTitle(ids[i]),
+              current: ids[i] === sid,
+              missing: _sessionExists(ids[i]) === false,
+            })
+          }
+        } catch (_) { list = [] }
+        _armedListCache = { at: now, sid: sid, list: list }
+        return list
+      }
+
       /** Snapshot of the runner for the bound session, shaped for the overlay.
        *  `state` is one of: stopped | armed | scheduled | paused. */
-      function _makeAutoRetryView() {
-        var rec = _activeAutoRetryRecord()
+      function _makeAutoContinueView() {
+        var rec = _activeAutoContinueRecord()
         var now = Date.now()
         var base = {
           state: rec ? (rec.paused ? 'paused' : (rec.pending ? 'scheduled' : 'armed')) : 'stopped',
           sessionId: _sessionId || null,
           remaining: rec ? rec.remaining : 0,
-          maxConsecutive: _alertPref('autoRetryMaxConsecutive') || 0,
+          maxConsecutive: _alertPref('autoContinueMaxConsecutive') || 0,
           backoffLevel: rec ? rec.backoffLevel : 0,
           cooldownUntil: rec ? rec.cooldownUntil : null,
           nextEmitAtMs: rec ? rec.nextEmitAtMs : null,
           lastSendAt: rec ? rec.lastSendAt : null,
           lastRequestId: rec ? rec.lastRequestId : null,
           inCooldown: !!(rec && inCooldown(rec.cooldownUntil, now)),
-          continueText: _alertStr('autoRetryContinueText'),
-          graceMs: _alertPref('autoRetryGraceMs'),
-          cooldownMs: _alertPref('autoRetryCooldownMs'),
-          maxBackoffMs: _alertPref('autoRetryMaxBackoffMs'),
-          echoWindowMs: _alertPref('autoRetryEchoWindowMs'),
+          continueText: _alertStr('autoContinueText'),
+          graceMs: _alertPref('autoContinueGraceMs'),
+          cooldownMs: _alertPref('autoContinueCooldownMs'),
+          maxBackoffMs: _alertPref('autoContinueMaxBackoffMs'),
+          echoWindowMs: _alertPref('autoContinueEchoWindowMs'),
         }
         if (rec && rec.maxConsecutive) {
           // Sent-count: 0 right after arming, +1 per really-sent auto-continue
@@ -1887,44 +2213,14 @@ var _PREFS_MAX_RETRIES = 8
         return base
       }
 
-      /** Live listeners + last-view replay for the composer send-status chip
-       *  (§8b). The send button lives OUTSIDE the flash trigger overlay, so the
-       *  cross-plugin stylesheet that recolours dsh-flash's own button cannot
-       *  reach it; a React slot inside `conversation.input.right` renders this
-       *  chip instead. The module-level channel decouples the component from
-       *  token-source setup timing — the same "no racing" pattern the resident
-       *  overlay store uses (§6), but as a plain pub/sub so a React component
-       *  can subscribe and re-render on every publish. Disposed with the factory. */
-      var _autoRetryViewListeners = new Set()
-      var _autoRetryViewLatest = null
-
-      /** Fan an auto-retry view out to every subscriber, keeping the last one
-       *  so a component that mounts between publishes still renders correctly. */
-      function _emitAutoRetryView(view) {
-        _autoRetryViewLatest = view
-        _autoRetryViewListeners.forEach(function (fn) {
-          try { fn(view) } catch (_) {}
-        })
-      }
-
-      /** Subscribe to auto-retry view publishes. The latest view (if any) is
-       *  replayed immediately, so the subscriber always has current state on
-       *  mount even when the source published before it subscribed. Returns an
-       *  unsubscribe function for useEffect cleanup. */
-      function _subscribeAutoRetryView(fn) {
-        _autoRetryViewListeners.add(fn)
-        if (_autoRetryViewLatest) { try { fn(_autoRetryViewLatest) } catch (_) {} }
-        return function () { _autoRetryViewListeners.delete(fn) }
-      }
-
       /** Publish the current view through the optional module-level bridge so
        *  the overlay component re-renders without racing token-source setup,
        *  and to the composer send-status subscribers (§8b). */
-      function _publishAutoRetryView() {
-        var view = _makeAutoRetryView()
-        _emitAutoRetryView(view)
-        if (_autoRetryStore && typeof _autoRetryStore.notify === 'function') {
-          try { _autoRetryStore.notify(view) } catch (_) {}
+      function _publishAutoContinueView() {
+        var view = _makeAutoContinueView()
+        _emitAutoContinueView(view)
+        if (_autoContinueStore && typeof _autoContinueStore.notify === 'function') {
+          try { _autoContinueStore.notify(view) } catch (_) {}
         }
       }
 
@@ -1960,13 +2256,13 @@ var _PREFS_MAX_RETRIES = 8
       function _matchesContinueWord(text) {
         var n = _normalizeContinue(text)
         if (!n) return false
-        var configured = _alertStr('autoRetryContinueText')
+        var configured = _alertStr('autoContinueText')
         if (_normalizeContinue(configured) === n) return true
         return n === '继续' || n === 'continue' || n === 'cont'
           || n === 'resume' || n === 'res'
       }
 
-      /** user/message companion hook: when auto-retry is NOT already armed and
+      /** user/message companion hook: when auto-continue is NOT already armed and
        *  the human typed a bare continue word ("继续 / continue / resume") into
        *  THIS session, ARM auto-continue immediately — no confirmation dialog,
        *  the user typing the continue word IS the explicit opt-in. Runs in every
@@ -1976,7 +2272,7 @@ var _PREFS_MAX_RETRIES = 8
        *  short-circuits armed sessions (arming is idempotent regardless). */
       function _autoArmOnContinue(entry, time) {
         try {
-          var rec = _activeAutoRetryRecord()
+          var rec = _activeAutoContinueRecord()
           if (rec && rec.armed) return                    // already running
           var text = _firstTextOf(entry.text != null ? entry.text : entry)
           if (!text || !_matchesContinueWord(text)) return
@@ -1987,7 +2283,33 @@ var _PREFS_MAX_RETRIES = 8
           // resident indicator reflects the now-armed state on the next poll.
           // force=true so a budget-parked (paused) session is re-opened too: the
           // user typing "继续" again IS the explicit opt-in to let it run again.
-          _armAutoRetry(true)
+          _armAutoContinue(true)
+          // Surface ONE info alert recording that the user's continue word
+          // actually OPENED auto-continue for this session, naming the detected
+          // input and the opened budget state. Resolve the human-friendly
+          // location strings HERE in this shallow data-layer scope (as the
+          // turn-verdict writer does) so the deep `message` closure in the
+          // alert provider references only plain locals — referencing a
+          // top-level helper from inside that deep closure triggers esbuild's
+          // cross-scope rename (the `_pathBase is not defined` crash). Skip if
+          // arming did not actually succeed (e.g. no bound/open session): then
+          // the session is not armed, so there is nothing to toast.
+          var opened = _activeAutoContinueRecord()
+          if (opened && opened.armed) {
+            var maxAlloc = (typeof opened.maxConsecutive === 'number' ? opened.maxConsecutive : 0)
+              || (_alertPref('autoContinueMaxConsecutive') || 0)
+            _autoContinueArmedPending = {
+              sessionId: sid,
+              text: text,
+              at: Date.now(),
+              workspace: _pathBase(_sessionWorkspace(sid)),
+              sessionName: _sessionDisplayTitle(sid),
+              maxConsecutive: maxAlloc,
+              remaining: (typeof opened.remaining === 'number' ? opened.remaining : 0),
+              paused: !!(opened && opened.paused),
+              scheduled: !!(opened && opened.pending),
+            }
+          }
         } catch (e) {
           // Non-fatal: arming must never disrupt message processing.
         }
@@ -2057,13 +2379,12 @@ var _PREFS_MAX_RETRIES = 8
       }
 
       function _processEntries(entries, opts) {
-        var foundUsageInBatch = false
         // `replay` marks a full-snapshot reproduction (history replace from
         // compaction/compress, or the initial bind scan) rather than a live
         // incremental event. During a replay the session provably still exists,
         // so re-delivered historical turn/end and user/message entries must be
         // re-accounted (usage, ledger, assistant tail) but must NOT mutate the
-        // auto-retry armed state — a compaction replacing the history must never
+        // auto-continue armed state — a compaction replacing the history must never
         // clear a persisted arm. Only live events may arm/disarm.
         var replay = !!(opts && opts.replay)
         for (var i = 0; i < entries.length; i++) {
@@ -2097,7 +2418,6 @@ var _PREFS_MAX_RETRIES = 8
                 cacheWriteTokens: typeof usage.cacheWriteTokens === 'number' ? usage.cacheWriteTokens : 0,
                 reasoningTokens: typeof usage.reasoningTokens === 'number' ? usage.reasoningTokens : 0,
               }
-              foundUsageInBatch = true
             } else {
               // Log why we couldn't extract usage (helps debug "unavailable")
               var dataKeys = ev.data ? Object.keys(ev.data).join(',') : '(no data)'
@@ -2240,19 +2560,38 @@ var _PREFS_MAX_RETRIES = 8
               // replayed history of completed turns (compaction) must not clear
               // a persisted arm while the session still exists.
               if (!replay) {
-                _handleTurnEnd(reason)
-                // Turn-ending judgement (info toast, plan A path): classify how
-                // THIS live turn settled from its reason + the assistant tail,
-                // and queue ONE unique-id info alert. The provider's poll claims
-                // it exactly once. Replay stays silent — history is not a "this
-                // turn just ended" signal and would only spam on reload/compaction.
-                var verdict = _classifyTurnEnd(reason, _lastAssistantText)
-                if (verdict) {
-                  _turnVerdictPending = {
-                    sessionId: _sessionId,
-                    at: typeof ev.time === 'number' ? ev.time : Date.now(),
-                    verdictKey: verdict.verdictKey,
-                    detail: verdict.detail,
+                // _handleTurnEnd returns whether THIS live turn-ending actually
+                // RESET the auto-continue consecutive counter (fresh re-arm /
+                // refill, or a settled stand-down). The "本轮对话判定" toast is
+                // gated on that: it only appears when the counter is judged to
+                // need reset — a mid-run retry that just keeps the same budget
+                // going, or a plain "welcome back / waiting for answer" ending
+                // that leaves the counter untouched, must stay quiet instead of
+                // toasting every live turn.
+                var verdictReset = _handleTurnEnd(reason)
+                if (verdictReset) {
+                  // Turn-ending judgement (info toast, plan A path): classify how
+                  // THIS live turn settled from its reason + the assistant tail,
+                  // and queue ONE unique-id info alert. The provider's poll claims
+                  // it exactly once. Replay stays silent — history is not a "this
+                  // turn just ended" signal and would only spam on reload/compaction.
+                  var verdict = _classifyTurnEnd(reason, _lastAssistantText)
+                  if (verdict) {
+                    // Resolve the human-friendly location (workspace basename +
+                    // session display name) HERE, in this shallow provider scope,
+                    // exactly as _noteAutoContinueExit does for the exited alert.
+                    // Only the resulting strings ride in the pending object, so the
+                    // message closure below never references a top-level helper
+                    // from inside a deep closure (which tripped esbuild's
+                    // cross-scope rename and crashed as `_pathBase is not defined`).
+                    _turnVerdictPending = {
+                      sessionId: _sessionId,
+                      at: typeof ev.time === 'number' ? ev.time : Date.now(),
+                      verdictKey: verdict.verdictKey,
+                      detail: verdict.detail,
+                      workspace: _pathBase(_sessionWorkspace(_sessionId)),
+                      sessionName: _sessionDisplayTitle(_sessionId),
+                    }
                   }
                 }
               }
@@ -2284,7 +2623,7 @@ var _PREFS_MAX_RETRIES = 8
                 // Snapshot whether the guard was already running the instant
                 // this message landed: a message that interrupts an armed retry
                 // is a deliberate human take-over, so it must NOT re-offer.
-                var enteredArmed = !!(_activeAutoRetryRecord() && _activeAutoRetryRecord().armed)
+                var enteredArmed = !!(_activeAutoContinueRecord() && _activeAutoContinueRecord().armed)
                 _handleUserMessage(logEntry, typeof ev.time === 'number' ? ev.time : Date.now())
                 if (!enteredArmed) _autoArmOnContinue(logEntry, typeof ev.time === 'number' ? ev.time : Date.now())
               }
@@ -2293,18 +2632,6 @@ var _PREFS_MAX_RETRIES = 8
             }
             if (seq >= 0 && seq > _lastProcessedSeq) _lastProcessedSeq = seq
           }
-        }
-        // Diagnostic: report what we found in this batch
-        if (foundUsageInBatch) {
-          var p = _lastUsage
-            ? _lastUsage.inputTokens + (_lastUsage.cacheReadTokens || 0) + (_lastUsage.cacheWriteTokens || 0)
-            : 0
-          console.log('[dsh-flash-ctx-mon] usage from events: pressure=' + p
-            + ' input=' + (_lastUsage ? _lastUsage.inputTokens : '?')
-            + ' cacheR=' + (_lastUsage ? _lastUsage.cacheReadTokens : '?')
-            + ' cacheW=' + (_lastUsage ? _lastUsage.cacheWriteTokens : '?')
-            + ' model=' + (_model || '?')
-            + ' window=' + (_contextWindow || '?'))
         }
       }
 
@@ -2318,7 +2645,7 @@ var _PREFS_MAX_RETRIES = 8
           // On replace (history reload from compaction/compress), reset
           // last-usage and re-scan the fresh snapshot. The full reprocessing
           // must be marked replay so historical turn/end & user/message events
-          // are re-accounted without clearing a persisted auto-retry arm.
+          // are re-accounted without clearing a persisted auto-continue arm.
           var isReplace = !!(win.change && win.change.kind === 'replace')
           if (isReplace) {
             _lastUsage = null
@@ -2344,7 +2671,7 @@ var _PREFS_MAX_RETRIES = 8
         _unsubscribe = null
         // A bind was torn down (session switch / start-over): nudge the quick
         // switch to re-evaluate so it hides until the new session binds.
-        if (hadSubscription && _notifyAutoRetryQuick) { try { _notifyAutoRetryQuick() } catch (_) {} }
+        if (hadSubscription && _notifyAutoContinueQuick) { try { _notifyAutoContinueQuick() } catch (_) {} }
         if (_bindRetryTimer) { clearTimeout(_bindRetryTimer); _bindRetryTimer = null }
         _lastUsage = null
         _lastProcessedSeq = -1
@@ -2366,7 +2693,7 @@ var _PREFS_MAX_RETRIES = 8
             _unsubscribe = binding.eventSource.subscribe(_onEventWindowChange)
             // A session is now bound: nudge the quick-control auto-continue
             // switch to re-evaluate so it appears the moment binding succeeds.
-            if (_notifyAutoRetryQuick) { try { _notifyAutoRetryQuick() } catch (_) {} }
+            if (_notifyAutoContinueQuick) { try { _notifyAutoContinueQuick() } catch (_) {} }
           } else {
             console.warn('[dsh-flash-ctx-mon] SessionEventTokenSource: no binding/eventSource for session ' + _sessionId
               + ' (binding only exists for an OPEN session)')
@@ -2375,17 +2702,17 @@ var _PREFS_MAX_RETRIES = 8
           console.warn('[dsh-flash-ctx-mon] SessionEventTokenSource: bindToSession error: ' + (e.message || e))
         }
         // Every bind (first bind, retry, and session switch) must republish the
-        // current auto-retry snapshot to the DOM indicator. The per-session rec
+        // current auto-continue snapshot to the DOM indicator. The per-session rec
         // survives _reset(), so returning to a previously armed session re-lights
         // the glow immediately (regression: the indicator was lost on switch-back
         // because switching sessions never re-published the view).
-        _publishAutoRetryView()
+        _publishAutoContinueView()
         // Restore the session's persisted choice: if the user last left auto-
         // continue armed for THIS session (e.g. after reloading the page, which
         // cleared _retryBySession), re-arm it so the state survives session
         // switches instead of silently resetting. A record already in memory
-        // short-circuits inside _armAutoRetry, so this is idempotent.
-        if (_wasAutoRetryArmed(_sessionId)) _armAutoRetry()
+        // short-circuits inside _armAutoContinue, so this is idempotent.
+        if (_wasAutoContinueArmed(_sessionId)) _armAutoContinue()
         // Same for the watchdog badge: any bind re-derives the unsettled set
         // (grace elapsed while unbound), so the red count stays live.
         _publishUnsettledView()
@@ -2627,13 +2954,13 @@ var _PREFS_MAX_RETRIES = 8
           // ── Auto-retry public API (§6) ─────────────────────────────────────
           // The persistent overlay drives the guard through these three
           // methods; state stays isolated per session id and the view is a
-          // live snapshot of the current session's record. armAutoRetry is
+          // live snapshot of the current session's record. armAutoContinue is
           // only ever reached from explicit user actions (the quick switch, the
           // resident Arm button), so it forces a re-arm: a budget-parked
           // (paused) session the user chooses to open again is re-seeded.
-          armAutoRetry: function () { return _armAutoRetry(true) },
-          disarmAutoRetry: function () { return _disarmAutoRetry('manual') },
-          getAutoRetryView: _makeAutoRetryView,
+          armAutoContinue: function () { return _armAutoContinue(true) },
+          disarmAutoContinue: function () { return _disarmAutoContinue('manual') },
+          getAutoContinueView: _makeAutoContinueView,
           /** Current bound session id (the session an auto-continue offer belongs
            *  to). Null when no session is materialized. Used by the alert provider
            *  to reject a stale continue-offer after a session switch. */
@@ -2650,11 +2977,19 @@ var _PREFS_MAX_RETRIES = 8
            *  known id because the host exposes no enumerable session list. */
           setSessionId: function (id) { _setBoundSession(_ctx, id) },
 
+          // ── Armed-session inventory (settings panel) ───────────────────────
+          // The persisted armed map spans sessions, but the state and the
+          // pref writers both live in this closure. The settings panel is
+          // module scope, so it reads the inventory and clears a single
+          // non-bound session's key through these two methods.
+          listArmedSessions: _listArmedSessions,
+          setSessionArmed: function (sessionId, armed) { _writeAutoContinuePref(sessionId, armed) },
+
           // ── Watchdog (unfinished-turn) public API ─────────────────────────
           // Form ① detection surface (docs/detecting-unfinished-session.zh-CN.md
           // §3.2). The ledger this token source feeds on turn/start and
           // turn/end lives in this same closure, so these read/write the SAME
-          // records the event sink updates — unlike auto-retry's per-session
+          // records the event sink updates — unlike auto-continue's per-session
           // arm state, the open-turn ledger spans sessions, so the query
           // returns every currently-unsettled session, not just the tracked one.
           //
@@ -2713,8 +3048,6 @@ var _PREFS_MAX_RETRIES = 8
     // is keyed by that id (`getSkillsFor`), so a component rendering for a
     // different session gets an empty list rather than someone else's.
 
-    /** The tag a loaded skill body always starts with. */
-    var SKILL_CONTENT_PREFIX = '<skill_content name="'
     /** How recent a first use must be to earn a notification (ms).
      *  The tracker replays a session's whole history when it binds, so without
      *  this every skill the session ever used would announce itself at once.
@@ -3288,17 +3621,88 @@ var _PREFS_MAX_RETRIES = 8
         if (skillTracker) {
           var freshSkills = skillTracker.claimNewSkills(Date.now())
           for (var sj = 0; sj < freshSkills.length; sj++) {
-            alerts.push((function (name) {
-              return {
+            (function (name) {
+              // Snapshot this skill's detail and start the async catalog fetch
+              // that enriches the alert's detail page (count/via/first/last now,
+              // description + SKILL.md path once the catalog resolves).
+              var sessionId = skillTracker.getSessionId ? skillTracker.getSessionId() : null
+              var rec = null
+              var all = skillTracker.getSkillsFor ? skillTracker.getSkillsFor(sessionId) : []
+              for (var si = 0; si < all.length; si++) {
+                if (all[si] && all[si].name === name) { rec = all[si]; break }
+              }
+              trackSkillAlertDetail(sessionId, rec)
+              alerts.push({
                 id: 'ctx-skill-used-' + name,
                 severity: 'info',
                 title: function () { return t('alertSkillUsed') },
-                message: function () { return name },
+                message: function () { return skillAlertDetailText(name) },
                 icon: '🧩',
                 timestamp: Date.now(),
                 dismissible: true,
-              }
-            })(freshSkills[sj]))
+                // The host renders `alert.actions` as clickable buttons in the
+                // alert's detail modal and settles each onClick through its
+                // generic action channel (accepts a plain { message, level,
+                // close } result, a status string, a bare success, or a promise
+                // that resolves to any of those). This is the wiring that makes
+                // "在侧栏打开" actually WORK in the detail page — the earlier
+                // inert SKILL.md path text was rejected for being non-clickable.
+                // onClick resolves the skill's SKILL.md path lazily from the
+                // same catalog lookup the detail text uses and opens it in the
+                // sidebar via the panel's existing openResource path. Returning
+                // undefined closes the modal on success; on failure it returns a
+                // status and keeps the modal open so the user can retry.
+                actions: [
+                  {
+                    id: 'open-skill-sidebar-' + name,
+                    label: function () { return t('ctxSkillsOpen') },
+                    primary: true,
+                    // Opt this single action into the host's history restore:
+                    // the host serializes the button metadata + `payload` when
+                    // the alert moves to history, and calls the provider's
+                    // actionsForHistory(entry) hook when the entry is reopened.
+                    // Only actions carrying persistInHistory survive into a
+                    // history detail — no other action is persisted.
+                    persistInHistory: true,
+                    payload: { sessionId: sessionId },
+                    onClick: function (alert, actApi) {
+                      var detail = _skillAlertDetail[name]
+                      var sessionId = detail && detail.sessionId
+                      var path = detail && detail.path
+                      if (!sessionId) {
+                        return { message: t('ctxSkillsOpenFailed'), level: 'error' }
+                      }
+                      if (!path || detail.status !== 'ready') {
+                        // The catalog may still be resolving (the detail text is
+                        // built from the same lazy lookup, so a click before it
+                        // settles sees no path yet). Await that lookup, then
+                        // open; if it never yields a path the skill simply had
+                        // no SKILL.md catalog entry.
+                        var pending = fetchSkillCatalog(_prefCtx, sessionId)
+                        if (pending && typeof pending.then === 'function') {
+                          // Returning a promise is supported by the host's
+                          // action settle path; on resolve we re-read the now
+                          // ready cache and close the modal on success.
+                          return pending.then(function () {
+                            var cur = _skillAlertDetail[name]
+                            if (!cur || !cur.path) {
+                              return { message: t('ctxSkillsOpenFailed'), level: 'error' }
+                            }
+                            var opened = openSkillFileInSidebar(_prefCtx, cur.sessionId, cur.path)
+                            return opened ? undefined : { message: t('ctxSkillsOpenFailed'), level: 'error' }
+                          }, function () {
+                            return { message: t('ctxSkillsOpenFailed'), level: 'error' }
+                          })
+                        }
+                        return { message: t('ctxSkillsOpenFailed'), level: 'error' }
+                      }
+                      var opened = openSkillFileInSidebar(_prefCtx, sessionId, path)
+                      return opened ? undefined : { message: t('ctxSkillsOpenFailed'), level: 'error' }
+                    },
+                  },
+                ],
+              })
+            })(freshSkills[sj])
           }
         }
 
@@ -3308,22 +3712,51 @@ var _PREFS_MAX_RETRIES = 8
         // naming that reason. The pending is CLAIMED on first read (nulled), so
         // the alert is emitted exactly once and, after it leaves the registry
         // (eviction/refresh), will never be re-toasted.
-        var exitedPending = _autoRetryExitedPending
+        var exitedPending = _autoContinueExitedPending
         if (exitedPending && exitedPending.sessionId === (tokenSource && tokenSource.getSessionId ? tokenSource.getSessionId() : null)) {
-          _autoRetryExitedPending = null
+          _autoContinueExitedPending = null
           var exitedAt = typeof exitedPending.at === 'number' ? exitedPending.at : Date.now()
           alerts.push({
             id: 'ctx-auto-continue-exited-' + exitedAt,
             severity: 'info',
-            title: function () { return t('alertAutoRetryExited') },
+            title: function () { return t('alertAutoContinueExited') },
             message: function () {
-              var reasonText = t(autoRetryExitedReasonKey(exitedPending.reason))
-              var locate = autoRetryExitedLocate(exitedPending.sessionId, exitedPending.workspace, exitedPending.sessionName)
+              var reasonText = t(autoContinueExitedReasonKey(exitedPending.reason))
+              var locate = autoContinueExitedLocate(exitedPending.sessionId, exitedPending.workspace, exitedPending.sessionName)
               var detail = exitedPending.detail ? (' · ' + exitedPending.detail) : ''
               return locate ? reasonText + locate + detail : reasonText + detail
             },
             icon: '🔁',
             timestamp: exitedAt,
+            dismissible: true,
+          })
+        }
+
+        // "Auto-continue opened by continue word" info alert — the complement
+        // of the "exited" alert above. When the data layer records that the
+        // user's wide-open continue word just ARMED auto-continue for the
+        // current session, surface ONE info toast naming the detected input
+        // and the opened budget state. Claimed once (nulled), emitted exactly
+        // once, and never re-toasted after registry eviction.
+        var armedPending = _autoContinueArmedPending
+        if (armedPending && armedPending.sessionId === (tokenSource && tokenSource.getSessionId ? tokenSource.getSessionId() : null)) {
+          _autoContinueArmedPending = null
+          var armedAt = typeof armedPending.at === 'number' ? armedPending.at : Date.now()
+          var armedLoc = autoContinueExitedLocate(armedPending.sessionId, armedPending.workspace, armedPending.sessionName)
+          alerts.push({
+            id: 'ctx-auto-continue-armed-' + armedAt,
+            severity: 'info',
+            title: function () { return t('alertAutoContinueArmed') },
+            message: function () {
+              var inputText = t('autoContinueArmedInput').replace('{value}', String(armedPending.text))
+              var budgetText = t('autoContinueArmedBudget')
+                .replace('{max}', String(armedPending.maxConsecutive))
+              var tail = ''
+              if (armedLoc) tail = ' ' + armedLoc
+              return inputText + budgetText + tail
+            },
+            icon: '🔁',
+            timestamp: armedAt,
             dismissible: true,
           })
         }
@@ -3338,16 +3771,37 @@ var _PREFS_MAX_RETRIES = 8
         if (verdictPending && verdictPending.sessionId === (tokenSource && tokenSource.getSessionId ? tokenSource.getSessionId() : null)) {
           _turnVerdictPending = null
           var verdictAt = typeof verdictPending.at === 'number' ? verdictPending.at : Date.now()
+          // Location suffix (workspace basename + session display name) so the
+          // user can place WHICH session's turn this judgement names — the
+          // same human-friendly identity the "exited auto-continue" alert
+          // shows (durable title, falling back to the raw session id). It is
+          // RESOLVED HERE in the SHALLOW scope from the strings already
+          // computed when the pending was queued (see the writer above), so
+          // the message closure below captures only the plain local
+          // `verdictLoc` string — it never references a top-level helper.
+          // (Referencing a top-level helper from inside the deep message
+          // closure triggers esbuild's cross-scope rename, which suffixes the
+          // helper's definition but can leave the closure's reference
+          // unsuffixed — the `_pathBase is not defined` crash. This verdict
+          // block is structurally identical to the exited block above.)
+          var verdictLoc = autoContinueExitedLocate(
+            verdictPending.sessionId,
+            verdictPending.workspace,
+            verdictPending.sessionName,
+          )
           alerts.push({
             id: 'ctx-turn-verdict-' + verdictAt,
             severity: 'info',
             title: function () { return t('turnVerdictTitle') },
             message: function () {
               var verdictText = t(verdictPending.verdictKey)
+              var tail = ''
+              var loc = verdictLoc
+              if (loc) tail = ' ' + loc
               if (verdictPending.detail) {
-                return verdictText + t('turnVerdictDetail').replace('{value}', verdictPending.detail)
+                return verdictText + t('turnVerdictDetail').replace('{value}', verdictPending.detail) + tail
               }
-              return verdictText
+              return verdictText + tail
             },
             icon: '🔵',
             timestamp: verdictAt,
@@ -3406,6 +3860,57 @@ var _PREFS_MAX_RETRIES = 8
           if (skillUnsub) { try { skillUnsub() } catch (_) {} skillUnsub = null }
           if (tokenSource) { tokenSource.stop(); tokenSource = null }
           _activeTokenSource = null
+        },
+        // Host ask: the user reopened one of OUR history entries, whose live
+        // onClick closure could not be serialized. Rebuild ONLY the action we
+        // explicitly marked persistInHistory (the skill opener), using the
+        // sessionId the host stored in `entry.payload` so it still resolves
+        // even if the in-memory skill-detail cache was reset/evicted. Every
+        // other alert action stays out of history.
+        actionsForHistory: function (entry) {
+          var id = entry && entry.id
+          if (!id || id.indexOf('ctx-skill-used-') !== 0) return undefined
+          var name = id.slice('ctx-skill-used-'.length)
+          if (!name) return undefined
+          // The host stored our serialized meta (with payload) in
+          // entry.historyActions; the session id it carries keeps the opener
+          // working even after the in-memory skill-detail cache is reset.
+          var sessId = null
+          if (entry && Array.isArray(entry.historyActions)) {
+            for (var hi = 0; hi < entry.historyActions.length; hi++) {
+              var meta = entry.historyActions[hi]
+              if (meta && meta.payload && meta.payload.sessionId) { sessId = meta.payload.sessionId; break }
+            }
+          }
+          return [
+            {
+              id: 'open-skill-sidebar-' + name,
+              label: function () { return t('ctxSkillsOpen') },
+              primary: true,
+              onClick: function (alert, actApi) {
+                var detail = _skillAlertDetail[name]
+                var sessionId = sessId || (detail && detail.sessionId)
+                if (!sessionId) {
+                  return { message: t('ctxSkillsOpenFailed'), level: 'error' }
+                }
+                var pending = fetchSkillCatalog(_prefCtx, sessionId)
+                if (pending && typeof pending.then === 'function') {
+                  return pending.then(function () {
+                    var cur = _skillAlertDetail[name]
+                    var p = cur && cur.path
+                    if (!p) {
+                      return { message: t('ctxSkillsOpenFailed'), level: 'error' }
+                    }
+                    var opened = openSkillFileInSidebar(_prefCtx, sessionId, p)
+                    return opened ? undefined : { message: t('ctxSkillsOpenFailed'), level: 'error' }
+                  }, function () {
+                    return { message: t('ctxSkillsOpenFailed'), level: 'error' }
+                  })
+                }
+                return { message: t('ctxSkillsOpenFailed'), level: 'error' }
+              },
+            },
+          ]
         },
       }
     }
@@ -3525,7 +4030,7 @@ var _PREFS_MAX_RETRIES = 8
         minWidth: '42px',
         textAlign: 'right',
       },
-      autoRetryTextInput: {
+      autoContinueTextInput: {
         width: '100%',
         boxSizing: 'border-box',
         padding: '4px 8px',
@@ -3536,6 +4041,43 @@ var _PREFS_MAX_RETRIES = 8
         fontSize: '12px',
         lineHeight: '20px',
         marginTop: '2px',
+      },
+      // Armed-session inventory (settings panel, below the auto-continue params).
+      armedListTitle: {
+        fontSize: '11px',
+        color: 'var(--dsw-alias-label-secondary, #8b949e)',
+        marginTop: '4px',
+        opacity: 0.8,
+      },
+      armedListRow: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        padding: '4px 0',
+        borderTop: '0.5px solid var(--dsw-alias-border-l1, #0002)',
+        minWidth: 0,
+      },
+      armedListName: {
+        flex: 1,
+        minWidth: 0,
+        fontSize: '12px',
+        color: 'var(--dsw-alias-label-primary, #c9d1d9)',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+      },
+      // Same geometry as `armedListName`, plus link affordance. The row keeps
+      // the anchor as its flex child so long titles still ellipsize.
+      armedListLink: {
+        flex: 1,
+        minWidth: 0,
+        fontSize: '12px',
+        color: 'var(--dsw-alias-brand-primary, #58a6ff)',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+        cursor: 'pointer',
+        textDecoration: 'none',
       },
       // Monitor config modal
       monitorModalMask: {
@@ -3615,7 +4157,7 @@ var _PREFS_MAX_RETRIES = 8
         color: 'var(--dsw-alias-label-secondary, #8b949e)',
         fontSize: '12px',
       },
-      // Fold toggles for the config-params and auto-retry sections — same
+      // Fold toggles for the config-params and auto-continue sections — same
       // style as the alert-preview toggle, one pattern for every collapsible
       // section in the panel. Each sits directly under its own divider, so it
       // deliberately carries no extra top margin.
@@ -3725,7 +4267,7 @@ var _PREFS_MAX_RETRIES = 8
       // Composer send-button indicator (§8b) — compact pill that sits right
       // before the submit action (conversation.input.right). Colors mirror the
       // resident flash-icon glow: green armed / orange scheduled / red paused.
-      sendAutoRetryInd: {
+      sendAutoContinueInd: {
         display: 'inline-flex',
         alignItems: 'center',
         gap: '5px',
@@ -3742,11 +4284,63 @@ var _PREFS_MAX_RETRIES = 8
         cursor: 'default',
         userSelect: 'none',
       },
-      sendAutoRetryDot: {
+      sendAutoContinueDot: {
         flex: 'none',
         width: '8px',
         height: '8px',
         borderRadius: '999px',
+      },
+      // Armed-session popover opened from the composer chip. Same surface
+      // tokens as the monitor modal, but anchored above the chip and sized to
+      // an inventory list rather than a config form. Rendered into a fixed
+      // body-level host (see `openArmedSessionsPopover`), so `position: fixed`
+      // never fights the composer's own clipping.
+      armedPopPanel: {
+        position: 'fixed',
+        minWidth: '248px',
+        maxWidth: '380px',
+        maxHeight: '340px',
+        overflowY: 'auto',
+        padding: '8px 10px 10px',
+        border: '0.5px solid var(--dsw-alias-border-l2, #0003)',
+        borderRadius: R.panel,
+        background: 'var(--dsw-alias-bg-layer-2, #fff)',
+        boxShadow: E.prominent,
+        color: 'var(--dsw-alias-label-primary, #000)',
+        fontSize: '12px',
+        textAlign: 'left',
+        pointerEvents: 'auto',
+        scrollbarWidth: 'thin',
+      },
+      armedPopHead: {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '8px',
+      },
+      armedPopTitle: {
+        fontWeight: 500,
+        fontSize: '12px',
+        color: 'var(--dsw-alias-label-primary, #000)',
+      },
+      armedPopClose: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        width: '20px',
+        height: '20px',
+        border: 0,
+        borderRadius: R.sm,
+        background: 'transparent',
+        color: 'var(--dsw-alias-label-secondary, #61666b)',
+        cursor: 'pointer',
+        fontSize: '11px',
+        padding: 0,
+      },
+      armedPopFooter: {
+        marginTop: '6px',
+        display: 'flex',
+        justifyContent: 'flex-end',
       },
       // Skills used in this session — detail rows in the config modal
       skillRow: {
@@ -3837,12 +4431,12 @@ var _PREFS_MAX_RETRIES = 8
     function _fmtSeconds(v) { return (Number(v) || 0) / 1000 + 's' }
     function _fmtCount(v) { return String(v) }
 
-    var AUTO_RETRY_SLIDER_FIELDS = [
-      { key: 'autoRetryGraceMs',        labelKey: 'autoRetryGraceMs',         tooltipKey: 'autoRetryGraceMsTip',         min: 1000,   max: 30000,   step: 500,   format: _fmtSeconds },
-      { key: 'autoRetryCooldownMs',     labelKey: 'autoRetryCooldownMs',      tooltipKey: 'autoRetryCooldownMsTip',      min: 5000,   max: 120000,  step: 5000,  format: _fmtSeconds },
-      { key: 'autoRetryMaxConsecutive', labelKey: 'autoRetryMaxConsecutive',  tooltipKey: 'autoRetryMaxConsecutiveTip',  min: 1,      max: 12,      step: 1,     format: _fmtCount },
-      { key: 'autoRetryMaxBackoffMs',   labelKey: 'autoRetryMaxBackoffMs',    tooltipKey: 'autoRetryMaxBackoffMsTip',    min: 10000,  max: 900000,  step: 10000, format: _fmtSeconds },
-      { key: 'autoRetryEchoWindowMs',   labelKey: 'autoRetryEchoWindowMs',    tooltipKey: 'autoRetryEchoWindowMsTip',    min: 5000,   max: 120000,  step: 1000,  format: _fmtSeconds },
+    var AUTO_CONTINUE_SLIDER_FIELDS = [
+      { key: 'autoContinueGraceMs',        labelKey: 'autoContinueGraceMs',         tooltipKey: 'autoContinueGraceMsTip',         min: 1000,   max: 30000,   step: 500,   format: _fmtSeconds },
+      { key: 'autoContinueCooldownMs',     labelKey: 'autoContinueCooldownMs',      tooltipKey: 'autoContinueCooldownMsTip',      min: 5000,   max: 120000,  step: 5000,  format: _fmtSeconds },
+      { key: 'autoContinueMaxConsecutive', labelKey: 'autoContinueMaxConsecutive',  tooltipKey: 'autoContinueMaxConsecutiveTip',  min: 1,      max: 12,      step: 1,     format: _fmtCount },
+      { key: 'autoContinueMaxBackoffMs',   labelKey: 'autoContinueMaxBackoffMs',    tooltipKey: 'autoContinueMaxBackoffMsTip',    min: 10000,  max: 900000,  step: 10000, format: _fmtSeconds },
+      { key: 'autoContinueEchoWindowMs',   labelKey: 'autoContinueEchoWindowMs',    tooltipKey: 'autoContinueEchoWindowMsTip',    min: 5000,   max: 120000,  step: 1000,  format: _fmtSeconds },
     ]
 
     var MONITOR_TITLE_KEY = {
@@ -3902,7 +4496,7 @@ var _PREFS_MAX_RETRIES = 8
         return function () { document.removeEventListener('keydown', onKey) }
       }, [onClose])
 
-      // Keep the auto-retry runner status live while the panel is open: the
+      // Keep the auto-continue runner status live while the panel is open: the
       // 1s tick refreshes the cooldown / scheduled countdown badges below.
       useEffect(function () {
         var iv = setInterval(function () { setTick(function (v) { return v + 1 }) }, 1000)
@@ -3941,111 +4535,6 @@ var _PREFS_MAX_RETRIES = 8
         )
       }
 
-      // ── Auto-retry runner live status (resident overlay, §6 of the design) ──
-      function getRunnerView() {
-        var src = _activeTokenSource
-        if (!src || typeof src.getAutoRetryView !== 'function') return null
-        try { return src.getAutoRetryView() || null } catch (_) { return null }
-      }
-      function fmtSeconds(ms) {
-        var s = Math.max(0, Math.ceil((Number(ms) || 0) / 1000))
-        if (s >= 60) { var m = Math.floor(s / 60); return m + 'm ' + (s % 60) + 's' }
-        return s + 's'
-      }
-      function runnerCountdown(rv) {
-        if (!rv) return null
-        var now = Date.now()
-        if (rv.state === 'scheduled' && rv.nextEmitAtMs != null && rv.nextEmitAtMs > now) {
-          return { key: t('autoRetryScheduledLabel'), value: fmtSeconds(rv.nextEmitAtMs - now) }
-        }
-        if (rv.cooldownUntil && rv.cooldownUntil > now) {
-          return { key: t('autoRetryCooldownLabel'), value: fmtSeconds(rv.cooldownUntil - now) }
-        }
-        return null
-      }
-      function runnerTrigger(which) {
-        var src = _activeTokenSource
-        if (!src || typeof src[which] !== 'function') return
-        try { src[which]() } catch (_) {}
-        setTick(function (v) { return v + 1 })
-      }
-
-      var runnerView = getRunnerView()
-      var runnerState = runnerView && runnerView.state ? runnerView.state : 'stopped'
-      var runnerStateText = {
-        stopped: t('autoRetryStateStopped'),
-        armed: t('autoRetryStateArmed'),
-        scheduled: t('autoRetryStateScheduled'),
-        paused: t('autoRetryStatePaused'),
-      }[runnerState] || t('autoRetryStateStopped')
-      var runnerStateColor = {
-        stopped: '#868e96',
-        armed: '#2f9e44',
-        scheduled: '#e8590c',
-        paused: '#e03131',
-      }[runnerState] || '#868e96'
-      var runnerAtt = null
-      if (runnerView) {
-        var _max = Number(runnerView.maxConsecutive) || 0
-        var _rem = runnerView.remaining
-        var _idx = runnerView.attemptIndex != null
-          ? runnerView.attemptIndex
-          : (_rem != null && _max > 0 ? String(Math.max(0, _max - _rem)) : '?')
-        runnerAtt = t('autoRetryAccumLabel') + ' ' + _idx + '/' + _max
-      }
-      var runnerCd = runnerCountdown(runnerView)
-      // Arm is meaningful when the guard is OFF (stopped — normal turn-on) or
-      // parked for the burn limit (paused / armed with no budget left — clicking
-      // re-seeds via armAutoRetry(true), the user's explicit re-open). It is
-      // disabled only when there is nothing to arm: no view/source, a continue
-      // already queued (scheduled), or an actively-armed runner that still has
-      // budget left to spend.
-      var armDisabled = !runnerView || runnerState === 'scheduled'
-        || (runnerState === 'armed' && runnerView.remaining != null && Number(runnerView.remaining) > 0)
-      var disarmDisabled = !runnerView || runnerState === 'stopped'
-      var RUNNER_MUTED = { fontSize: '12px', color: '#868e96', marginRight: '8px' }
-      var RUNNER_BTN = {
-        border: '1px solid currentColor',
-        borderRadius: '4px',
-        padding: '3px 10px',
-        fontSize: '11px',
-        lineHeight: '1.5',
-        background: 'transparent',
-        marginRight: '8px',
-      }
-      var autoRetryRunnerEl = h('div', { key: 'auto-retry-runner-status' },
-        h('div', { style: S.memSubSectionLabel }, t('autoRetryRunnerSection')),
-        h('div', { style: { marginTop: '6px', display: 'flex', alignItems: 'center', flexWrap: 'wrap' } },
-          h('span', {
-            style: {
-              display: 'inline-block',
-              border: '1px solid ' + runnerStateColor,
-              color: runnerStateColor,
-              borderRadius: '999px',
-              padding: '1px 8px',
-              fontSize: '11px',
-              marginRight: '8px',
-            },
-          }, runnerStateText),
-          runnerAtt ? h('span', { style: RUNNER_MUTED }, runnerAtt) : null,
-          runnerCd ? h('span', { style: RUNNER_MUTED }, runnerCd.key + ' ' + runnerCd.value) : null,
-        ),
-        h('div', { style: { marginTop: '8px', display: 'flex', alignItems: 'center' } },
-          h('button', {
-            type: 'button',
-            style: Object.assign({}, RUNNER_BTN, { color: '#2f9e44', opacity: armDisabled ? 0.45 : 1, cursor: armDisabled ? 'not-allowed' : 'pointer' }),
-            disabled: armDisabled,
-            onClick: function () { runnerTrigger('armAutoRetry') },
-          }, t('autoRetryArmNow')),
-          h('button', {
-            type: 'button',
-            style: Object.assign({}, RUNNER_BTN, { color: '#e03131', opacity: disarmDisabled ? 0.45 : 1, cursor: disarmDisabled ? 'not-allowed' : 'pointer' }),
-            disabled: disarmDisabled,
-            onClick: function () { runnerTrigger('disarmAutoRetry') },
-          }, t('autoRetryDisarm')),
-        ),
-      )
-
       // Configuration parameters — folded by default, like the alert preview.
       var fieldEls = h('div', { key: 'ctx-params-section' },
         // The skills section leads the body for the context monitor, so the
@@ -4067,36 +4556,126 @@ var _PREFS_MAX_RETRIES = 8
       // Auto-Retry tuning — the resident continue/stop runner's safety scalars
       // plus the exact continue text it resends. Folded by default like the
       // rest of the reference sections.
-      var continueText = _alertStr('autoRetryContinueText')
-      var autoRetryEl = h('div', { key: 'ctx-auto-retry-section' },
+      var continueText = _alertStr('autoContinueText')
+
+      // Armed-session inventory. The runner guards ONE session, but the
+      // persisted map keeps a key per session the user ever armed, so without
+      // this list those extra keys are invisible — and they used to look like
+      // "only one session actually turned auto-continue on". Kept out of the
+      // composer chip (which reports one session's state) and put here, where a
+      // disarmed entry can also be cleared.
+      //
+      // The inventory and its pref writers live inside the token source's
+      // closure, so this module-scope panel reaches them through the active
+      // source's public API (same channel as `_rearmActiveRunner`).
+      var armedSrc = _activeTokenSource
+      var armedSessions = []
+      if (armedSrc && typeof armedSrc.listArmedSessions === 'function') {
+        try { armedSessions = armedSrc.listArmedSessions() || [] } catch (_) { armedSessions = [] }
+      }
+      var armedMissing = armedSessions.filter(function (item) { return item.missing })
+      var armedListEl = h('div', { key: 'ctx-auto-armed-list' },
+        h('div', { style: S.armedListTitle }, t('autoContinueArmedListTitle')),
+        h('div', { style: S.paramHint }, t('autoContinueArmedListHint')),
+        armedMissing.length
+          ? h('button', {
+              type: 'button',
+              style: S.skillOpenBtn,
+              title: t('autoContinueArmedListPurge'),
+              onClick: function () {
+                _purgeMissingArmedSessions()
+                setTick(function (v) { return v + 1 })
+              },
+            }, t('autoContinueArmedListPurge'))
+          : null,
+        armedSessions.length
+          ? _renderArmedSessionRows(armedSessions, {
+              onMutate: function () { setTick(function (v) { return v + 1 }) },
+            })
+          : h('div', { style: S.paramHint }, t('autoContinueArmedListEmpty')),
+      )
+
+      var autoContinueEl = h('div', { key: 'ctx-auto-continue-section' },
         h('div', { style: S.monitorModalDivider }),
         h('button', {
           type: 'button',
           style: S.sectionFoldToggle,
           onClick: function () { setAutoFolded(function (v) { return !v }) },
         },
-          (autoFolded ? '▸ ' : '▾ ') + t('ctxAutoRetrySection'),
+          (autoFolded ? '▸ ' : '▾ ') + t('ctxAutoContinueSection'),
         ),
         !autoFolded
-          ? h('div', { style: Object.assign({}, S.paramGrid, { marginTop: '10px' }) },
-              AUTO_RETRY_SLIDER_FIELDS.map(renderSliderField),
-              h('div', { key: 'autoRetryContinueText', style: S.paramCell },
+          ? h('div', { key: 'ctx-auto-continue-body' },
+              h('div', { style: Object.assign({}, S.paramGrid, { marginTop: '10px' }) },
+              // Indicator surfaces — two independent toggles (glow ring on the
+              // resident flash icon vs. the composer send chip). Turning the
+              // ring off clears anything already stamped on <html> / the
+              // trigger; live-read so toggling applies immediately.
+              h('label', {
+                key: 'autoContinueIndicatorRing',
+                style: Object.assign({}, S.paramCell, { cursor: 'pointer' }),
+              },
+                h('div', { style: S.paramLabel },
+                  h('span', { style: S.switchIcon }, '◉'),
+                  h('span', null, t('autoContinueIndicatorRing')),
+                ),
+                h('div', { style: S.paramHint }, t('autoContinueIndicatorRingTip')),
+                h('input', {
+                  type: 'checkbox',
+                  checked: _alertBool('autoContinueIndicatorRing'),
+                  style: { marginTop: '6px' },
+                  onChange: function (e) {
+                    _writeAlertPref(_prefCtx, 'autoContinueIndicatorRing', e.target.checked, function (patch, rollback) { rollback() })
+                    setTick(function (v) { return v + 1 })
+                    // Re-sync whatever is stamped on <html> / the flash trigger
+                    // so toggling off clears it and toggling on re-applies it
+                    // right away instead of waiting on the next publish.
+                    try { _syncTriggerRepaint() } catch (_) {}
+                  },
+                }),
+              ),
+              h('label', {
+                key: 'autoContinueIndicatorSend',
+                style: Object.assign({}, S.paramCell, { cursor: 'pointer' }),
+              },
+                h('div', { style: S.paramLabel },
+                  h('span', { style: S.switchIcon }, '◉'),
+                  h('span', null, t('autoContinueIndicatorSend')),
+                ),
+                h('div', { style: S.paramHint }, t('autoContinueIndicatorSendTip')),
+                h('input', {
+                  type: 'checkbox',
+                  checked: _alertBool('autoContinueIndicatorSend'),
+                  style: { marginTop: '6px' },
+                  onChange: function (e) {
+                    _writeAlertPref(_prefCtx, 'autoContinueIndicatorSend', e.target.checked, function (patch, rollback) { rollback() })
+                    setTick(function (v) { return v + 1 })
+                    // The composer send chip subscribes to the module-level view
+                    // channel; fan the latest view back out so the chip's
+                    // visibility picks up this toggle immediately.
+                    try { _emitAutoContinueView(_autoContinueViewLatest) } catch (_) {}
+                  },
+                }),
+              ),
+              AUTO_CONTINUE_SLIDER_FIELDS.map(renderSliderField),
+              h('div', { key: 'autoContinueText', style: S.paramCell },
                 h('div', { style: S.paramLabel },
                   h('span', { style: S.switchIcon }, '✎'),
-                  h('span', null, t('autoRetryContinueText')),
+                  h('span', null, t('autoContinueText')),
                 ),
                 h('input', {
                   type: 'text',
-                  style: S.autoRetryTextInput,
+                  style: S.autoContinueTextInput,
                   value: continueText,
-                  placeholder: _CTX_ALERT_DEFAULTS.autoRetryContinueText,
+                  placeholder: _CTX_ALERT_DEFAULTS.autoContinueText,
                   onChange: function (e) {
-                    _writeAlertPref(_prefCtx, 'autoRetryContinueText', e.target.value, function (patch, rollback) { rollback() })
+                    _writeAlertPref(_prefCtx, 'autoContinueText', e.target.value, function (patch, rollback) { rollback() })
                     setTick(function (v) { return v + 1 })
                   },
                 }),
               ),
-              autoRetryRunnerEl,
+            ),
+            armedListEl,
             )
           : null,
       )
@@ -4179,7 +4758,7 @@ var _PREFS_MAX_RETRIES = 8
           h('div', { style: S.monitorModalBody },
             skillSectionEl,
             fieldEls,
-            autoRetryEl,
+            autoContinueEl,
             alertPreviewEl,
           ),
         ),
@@ -4200,6 +4779,86 @@ var _PREFS_MAX_RETRIES = 8
     /** Skill-catalog cache, keyed by session id. Only holds sessions we were
      *  asked about, and never merges two sessions' catalogs. */
     var _skillCatalogCache = {}
+
+    /** Enriched skill detail for the "Skill used" alert's detail page, keyed by
+     *  skill name. Captured at claim time from the tracker (count/via/first/last)
+     *  and patched in place once the async catalog resolves (description/path).
+     *  Survives only for the lifetime of the module — the alert message closures
+     *  read it lazily, so a late catalog response still enriches an already-open
+     *  detail page. */
+    var _skillAlertDetail = {}
+
+    /** Compose the plain-text block the "Skill used" alert shows on its detail
+     *  page (the host renders only `message` text, `pre-wrap`, so newlines are
+     *  real line breaks). Mirrors the fields of the session-skills section —
+     *  invocation method, catalog description and SKILL.md path — built from the
+     *  tracker snapshot + async catalog cache. (Count / first / last are not
+     *  shown on the detail page.) */
+    function skillAlertDetailText(name) {
+      var lines = []
+      var entry = _skillAlertDetail[name]
+      // The skill's own name leads the block, mirroring the row head of the
+      // session-skills section. It also keeps the toast's first clamped line
+      // informative (the host truncates the toast message to two lines).
+      lines.push(name)
+      if (!entry) return lines.join('\n')
+      var via = []
+      if (entry.viaModel > 0) via.push(t('ctxSkillsViaModel') + (entry.viaModel > 1 ? ' ×' + entry.viaModel : ''))
+      if (entry.viaUser > 0) via.push(t('ctxSkillsViaUser') + (entry.viaUser > 1 ? ' ×' + entry.viaUser : ''))
+      if (via.length) lines.push(t('ctxSkillsViaLabel') + ' ' + via.join(' / '))
+      if (entry.status === 'ready') {
+        if (entry.description) lines.push(t('ctxSkillsDesc') + entry.description)
+        else lines.push(t('ctxSkillsNoDesc'))
+        if (entry.path) lines.push(t('ctxSkillsPath') + entry.path)
+      } else if (entry.status === 'loading') {
+        lines.push(t('ctxSkillsLoading'))
+      } else if (entry.status === 'failed') {
+        lines.push(t('ctxSkillsFailed') + (entry.error ? ' · ' + entry.error : ''))
+      }
+      return lines.join('\n')
+    }
+
+    /** Capture a freshly-claimed skill's detail and kick off the async catalog
+     *  fetch that will patch `description`/`path` into `_skillAlertDetail`. */
+    function trackSkillAlertDetail(sessionId, rec) {
+      if (!sessionId || !rec || typeof rec.name !== 'string') return
+      _skillAlertDetail[rec.name] = {
+        sessionId: sessionId,
+        count: rec.count,
+        viaModel: rec.viaModel,
+        viaUser: rec.viaUser,
+        firstTime: rec.firstTime,
+        lastTime: rec.lastTime,
+        description: null,
+        path: null,
+        error: null,
+        status: 'loading',
+      }
+      var name = rec.name
+      fetchSkillCatalog(_prefCtx, sessionId).then(function (outcome) {
+        var cur = _skillAlertDetail[name]
+        if (!cur || cur.sessionId !== sessionId) return
+        var list = outcome && outcome.skills
+        if (!list) {
+          cur.status = 'failed'
+          cur.error = (outcome && outcome.error) || 'unknown'
+          return
+        }
+        var match = null
+        for (var i = 0; i < list.length; i++) {
+          var it = list[i]
+          if (it && it.name === name) { match = it; break }
+        }
+        cur.status = 'ready'
+        cur.description = (match && typeof match.description === 'string') ? match.description.trim() : ''
+        cur.path = (match && typeof match.path === 'string') ? match.path : ''
+      }, function (e) {
+        var cur = _skillAlertDetail[name]
+        if (!cur || cur.sessionId !== sessionId) return
+        cur.status = 'failed'
+        cur.error = ((e && e.message) || String(e))
+      })
+    }
 
     /** Build a dsh-resource:// file address. Mirrors the utility DSH ships in
      *  @deepseek-ai/dsh-util-workspace-path (component-encoded, `:` kept
@@ -4636,8 +5295,262 @@ var _PREFS_MAX_RETRIES = 8
       )
     }
 
+    // ─────────────────────────────────────────────────────────────────────────
+    // Armed-session inventory (shared rows + the chip popover).
+    //
+    // The runner guards ONE session, but the persisted map keeps a key for every
+    // session the user ever armed. Two surfaces now list that inventory — the
+    // settings panel and the composer chip popover reached by clicking the send
+    // chip (the same click-to-expand idea as the shell's context-usage meter) —
+    // so the row semantics live in ONE builder instead of two drifting copies.
+    function _renderArmedSessionRows(armedSessions, opts) {
+      var options = opts || {}
+      var nav = _resolveWorkspaceNavigation()
+      var src = _activeTokenSource
+
+      // A row is a live link when the session still exists, is not the bound
+      // one (clicking it would be a no-op) and the shell exposed its navigation
+      // service. Missing/current rows stay plain text.
+      function mutate(item) {
+        // The bound session owns a live record, so it must go through the runner
+        // (which also drops the pref); any other session only has the persisted
+        // key to clear. Both paths drop the armed-list cache themselves, so the
+        // next render re-reads the store instead of a stale snapshot.
+        try {
+          if (item.current) {
+            if (src && typeof src.disarmAutoContinue === 'function') src.disarmAutoContinue()
+          } else if (src && typeof src.setSessionArmed === 'function') {
+            src.setSessionArmed(item.sessionId, false)
+          }
+        } catch (_) {}
+        if (typeof options.onMutate === 'function') {
+          try { options.onMutate() } catch (_) {}
+        }
+      }
+
+      return h('div', null, armedSessions.map(function (item) {
+        var canOpen = !item.current && !item.missing
+          && nav && typeof nav.openSession === 'function'
+        return h('div', { key: item.sessionId, style: S.armedListRow },
+          canOpen
+            ? h('a', {
+                href: '#',
+                style: S.armedListLink,
+                title: t('autoContinueArmedListOpen') + ' · ' + item.sessionId,
+                onClick: function (ev) {
+                  if (ev && typeof ev.preventDefault === 'function') ev.preventDefault()
+                  try { nav.openSession(item.sessionId) } catch (_) {}
+                  if (typeof options.onNavigate === 'function') {
+                    try { options.onNavigate() } catch (_) {}
+                  }
+                },
+              }, item.title || item.sessionId)
+            : h('span', {
+                style: item.missing ? Object.assign({}, S.armedListName, { opacity: 0.6 }) : S.armedListName,
+                title: item.sessionId,
+              }, item.title || item.sessionId),
+          item.missing ? h('span', { style: S.paramHint }, t('autoContinueArmedListMissing')) : null,
+          item.current ? h('span', { style: S.skillBadge }, t('autoContinueArmedListCurrent')) : null,
+          h('button', {
+            type: 'button',
+            style: S.skillOpenBtn,
+            title: t('autoContinueArmedListDisarm'),
+            onClick: function () { mutate(item) },
+          }, t('autoContinueArmedListDisarm')),
+        )
+      }))
+    }
+
+    // Explicit cleanup only: `missing` rows are persisted keys whose session the
+    // controller no longer lists. Dropping them here (and nowhere
+    // automatically) keeps the inventory from either showing ghosts forever or
+    // deleting a key the snapshot simply had not loaded yet. The bound session,
+    // if it were flagged, still owns a live runner record, so it is skipped and
+    // must be disarmed on its own row.
+    function _purgeMissingArmedSessions() {
+      var src = _activeTokenSource
+      var list = []
+      try {
+        if (src && typeof src.listArmedSessions === 'function') list = src.listArmedSessions() || []
+      } catch (_) { list = [] }
+      for (var i = 0; i < list.length; i++) {
+        if (!list[i].missing || list[i].current) continue
+        try {
+          if (src && typeof src.setSessionArmed === 'function') {
+            src.setSessionArmed(list[i].sessionId, false)
+          }
+        } catch (_) {}
+      }
+    }
+
+    var _armedPopRoot = null
+    var _armedPopHost = null
+
+    /** Tear the chip popover down. Safe to call when it was never opened. */
+    function closeArmedSessionsPopover() {
+      if (_armedPopRoot) { try { _armedPopRoot.unmount() } catch (_) {} _armedPopRoot = null }
+      if (_armedPopHost) { try { _armedPopHost.remove() } catch (_) {} _armedPopHost = null }
+    }
+
     /**
-     * SendAutoRetryIndicator — the auto-continue ACTIVE state on the composer
+     * Open the armed-session inventory above the composer chip, or close it when
+     * it is already open (the chip is a toggle, like the context-usage meter).
+     *
+     * Mounted as its own React root in a body-level fixed host: the composer
+     * clips its own children, so an in-tree popover would be cut off at the
+     * input card's edge. The anchor rect is captured once at open time — the
+     * panel is dismissed by the next outside click or Escape, so there is no
+     * scrolled-away float to chase.
+     */
+    function toggleArmedSessionsPopover(anchorEl) {
+      if (_armedPopRoot) { closeArmedSessionsPopover(); return }
+      if (!ReactDOMClient || !ReactDOMClient.createRoot || typeof document === 'undefined') return
+      closeArmedSessionsPopover()
+      var rect = null
+      try {
+        rect = anchorEl && typeof anchorEl.getBoundingClientRect === 'function'
+          ? anchorEl.getBoundingClientRect()
+          : null
+      } catch (_) { rect = null }
+      var host = document.createElement('div')
+      host.setAttribute('data-dsh-flash-ctx-mon-armed-pop', '1')
+      host.style.cssText = 'position:fixed;inset:0;z-index:2100;pointer-events:none;'
+      document.body.appendChild(host)
+      _armedPopHost = host
+      try {
+        _armedPopRoot = ReactDOMClient.createRoot(host)
+        _armedPopRoot.render(h(ArmedSessionsPopover, {
+          rect: rect,
+          onClose: closeArmedSessionsPopover,
+        }))
+      } catch (e) {
+        console.error('[dsh-flash-ctx-mon] failed to open armed-session popover:', e)
+        closeArmedSessionsPopover()
+      }
+    }
+
+    /**
+     * ArmedSessionsPopover — the click panel behind the composer chip.
+     *
+     * Lists the cross-session inventory with the same rows the settings panel
+     * uses, and refreshes on every auto-continue publish so a disarm (here, in
+     * the panel, or in another window) lands without reopening.
+     */
+    function ArmedSessionsPopover(props) {
+      var rect = props.rect
+      var onClose = props.onClose
+      var _tick = useState(0)
+      var setTick = _tick[1]
+      var panelRef = useRef(null)
+
+      useEffect(function () {
+        return _subscribeAutoContinueView(function () { setTick(function (v) { return v + 1 }) })
+      }, [])
+
+      // Dismissal matches the shell's own popovers: outside pointer press or
+      // Escape closes. A press on the chip itself is skipped here — the chip's
+      // own onClick toggles, and doing both would close-then-reopen. A resize
+      // would strand the fixed panel away from its anchor, so it closes too.
+      // (Scroll is deliberately NOT a trigger: focusing the composer on click
+      // can scroll the page and would dismiss the panel the instant it opened.)
+      useEffect(function () {
+        function onDocPointer(ev) {
+          var panel = panelRef.current
+          var target = ev ? ev.target : null
+          if (panel && target && typeof panel.contains === 'function' && panel.contains(target)) return
+          if (target && typeof target.closest === 'function'
+            && target.closest('[data-dsh-flash-ctx-mon-send-ind]')) return
+          onClose()
+        }
+        function onDocKey(ev) {
+          if (ev && ev.key === 'Escape') onClose()
+        }
+        document.addEventListener('mousedown', onDocPointer, true)
+        document.addEventListener('keydown', onDocKey, true)
+        window.addEventListener('resize', onClose)
+        return function () {
+          document.removeEventListener('mousedown', onDocPointer, true)
+          document.removeEventListener('keydown', onDocKey, true)
+          window.removeEventListener('resize', onClose)
+        }
+      }, [])
+
+      var src = _activeTokenSource
+      var armedSessions = []
+      if (src && typeof src.listArmedSessions === 'function') {
+        try { armedSessions = src.listArmedSessions() || [] } catch (_) { armedSessions = [] }
+      }
+      var missing = armedSessions.filter(function (item) { return item.missing })
+      var view = null
+      if (src && typeof src.getAutoContinueView === 'function') {
+        try { view = src.getAutoContinueView() || null } catch (_) { view = null }
+      }
+      var isPaused = !!(view && view.state === 'paused')
+
+      var panelStyle = Object.assign({}, S.armedPopPanel)
+      if (rect) {
+        // Sit above the chip, right-aligned to it, and never off-screen.
+        panelStyle.right = Math.max(8, Math.round(window.innerWidth - rect.right)) + 'px'
+        panelStyle.bottom = Math.max(8, Math.round(window.innerHeight - rect.top + 8)) + 'px'
+      } else {
+        panelStyle.right = '16px'
+        panelStyle.bottom = '80px'
+      }
+
+      return h('div', {
+        ref: panelRef,
+        style: panelStyle,
+        role: 'dialog',
+        'aria-label': t('autoContinueArmedListTitle'),
+      },
+        h('div', { style: S.armedPopHead },
+          h('span', { style: S.armedPopTitle }, t('autoContinueArmedListTitle')),
+          h('button', {
+            type: 'button',
+            style: S.armedPopClose,
+            title: t('autoContinuePopClose'),
+            'aria-label': t('autoContinuePopClose'),
+            onClick: onClose,
+          }, '✕'),
+        ),
+        h('div', { style: S.paramHint }, t('autoContinueArmedListHint')),
+        missing.length
+          ? h('div', { key: 'armed-pop-purge' },
+              h('button', {
+                type: 'button',
+                style: S.skillOpenBtn,
+                title: t('autoContinueArmedListPurge'),
+                onClick: function () {
+                  _purgeMissingArmedSessions()
+                  setTick(function (v) { return v + 1 })
+                },
+              }, t('autoContinueArmedListPurge')),
+            )
+          : null,
+        armedSessions.length
+          ? _renderArmedSessionRows(armedSessions, {
+              onMutate: function () { setTick(function (v) { return v + 1 }) },
+              onNavigate: onClose,
+            })
+          : h('div', { style: S.paramHint }, t('autoContinueArmedListEmpty')),
+        isPaused
+          ? h('div', { style: S.armedPopFooter },
+              h('button', {
+                type: 'button',
+                style: S.skillOpenBtn,
+                title: t('autoContinueRearmHint'),
+                onClick: function () {
+                  try { _rearmActiveRunner() } catch (_) {}
+                  setTick(function (v) { return v + 1 })
+                },
+              }, t('autoContinuePopRearm')),
+            )
+          : null,
+      )
+    }
+
+    /**
+     * SendAutoContinueIndicator — the auto-continue ACTIVE state on the composer
      * send button. Rendered into the host's `conversation.input.right` slot,
      * which sits immediately before the submit action (right of the text entry,
      * in front of the send button) — the one place the resident flash-icon glow
@@ -4647,29 +5560,46 @@ var _PREFS_MAX_RETRIES = 8
      * Visibility is structural and session-safe:
      *   - the slot framework hands us the `sessionId` this composer belongs to;
      *   - we read the CURRENT view fresh on every render via
-     *     `_activeTokenSource.getAutoRetryView()` (authoritative, never stale);
+     *     `_activeTokenSource.getAutoContinueView()` (authoritative, never stale);
      *   - we render only when `view.sessionId === props.sessionId` AND the state
      *     is active (armed / scheduled / paused), so a stopped session shows
      *     nothing and one composer never shows another session's state.
      *
-     * A module-local subscription (`_subscribeAutoRetryView`) drives re-render
+     * A module-local subscription (`_subscribeAutoContinueView`) drives re-render
      * on each publish — the same no-racing channel the overlay uses, exposed as
      * a plain pub/sub rather than options polling.
      */
-    function SendAutoRetryIndicator(props) {
+    function SendAutoContinueIndicator(props) {
       var sessionId = props.sessionId
       var _tick = useState(0)
       var setTick = _tick[1]
 
       useEffect(function () {
-        return _subscribeAutoRetryView(function () { setTick(function (v) { return v + 1 }) })
+        return _subscribeAutoContinueView(function () { setTick(function (v) { return v + 1 }) })
+      }, [])
+
+      // A chip that unmounts (session switch, toggles) must not leave its
+      // armed-session panel floating over the new session. Registered up here,
+      // before the early returns below, so the hook order never changes.
+      useEffect(function () {
+        return function () { try { closeArmedSessionsPopover() } catch (_) {} }
       }, [])
 
       var src = _activeTokenSource
       var view = null
-      if (src && typeof src.getAutoRetryView === 'function') {
-        try { view = src.getAutoRetryView() || null } catch (_) { view = null }
+      if (src && typeof src.getAutoContinueView === 'function') {
+        try { view = src.getAutoContinueView() || null } catch (_) { view = null }
       }
+      // Composer send-chip is independently toggleable. When off (default),
+      // this component renders nothing regardless of the active session state;
+      // a whole-window view re-publish (fired from the settings toggle) drives
+      // the re-render that picks up the change immediately.
+      if (!_alertBool('autoContinueIndicatorSend')) return null
+      // The 上下文监控 master switch also masters this chip: with the context
+      // monitor OFF the send-chip must vanish even while the runner is still
+      // armed, and stay gone until the monitor is turned back on. Live-read so
+      // the switch-off publish (see _setMonitorOn) hides it right away.
+      if (!_getMonitorOn('context')) return null
       if (!view || !sessionId) return null
       if (view.sessionId !== sessionId) return null
       var state = view.state
@@ -4679,31 +5609,36 @@ var _PREFS_MAX_RETRIES = 8
       var max = view.maxConsecutive || 0
       var counter = max > 0 ? (idx + '/' + max) : null
 
-      var content = state === 'armed' ? t('autoRetrySendArmed')
-        : state === 'scheduled' ? t('autoRetrySendScheduled')
-        : t('autoRetrySendPaused')
+      var content = state === 'armed' ? t('autoContinueSendArmed')
+        : state === 'scheduled' ? t('autoContinueSendScheduled')
+        : t('autoContinueSendPaused')
       var color = state === 'armed' ? 'rgba(47,158,68,1)'
         : state === 'scheduled' ? 'rgba(232,89,12,1)'
         : 'rgba(224,49,49,1)'
-      var isPaused = state === 'paused'
+      // The chip still REPORTS one session's runner state, but clicking it now
+      // opens the cross-session inventory (the context-usage meter's
+      // click-to-expand gesture), where other armed sessions can be opened or
+      // disarmed. The paused re-arm action moved into that panel so a click has
+      // exactly one meaning; its title is folded into the hint.
+      var hint = content + ' · ' + t('autoContinueSendChipOpen')
 
       var buttonProps = {
         type: 'button',
         'data-dsh-flash-ctx-mon-send-ind': '1',
         'data-state': state,
-        title: isPaused ? t('autoRetryRearmHint') : t('autoRetryHint'),
-        'aria-label': isPaused ? t('autoRetryRearmHint') : t('autoRetryHint'),
-        style: isPaused ? Object.assign({}, S.sendAutoRetryInd, { cursor: 'pointer' }) : S.sendAutoRetryInd,
-      }
-      if (isPaused) {
-        buttonProps.onClick = function (ev) {
-          ev.preventDefault(); ev.stopPropagation()
-          try { _armAutoRetry(true) } catch (_) {}
-        }
+        title: hint,
+        'aria-label': hint,
+        'aria-haspopup': 'dialog',
+        style: Object.assign({}, S.sendAutoContinueInd, { cursor: 'pointer' }),
+        onClick: function (ev) {
+          if (ev && typeof ev.preventDefault === 'function') ev.preventDefault()
+          if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation()
+          toggleArmedSessionsPopover(ev && ev.currentTarget ? ev.currentTarget : null)
+        },
       }
 
       return h('button', buttonProps,
-        h('span', { style: Object.assign({}, S.sendAutoRetryDot, { background: color }) }),
+        h('span', { style: Object.assign({}, S.sendAutoContinueDot, { background: color }) }),
         h('span', null, content),
         counter ? h('span', { style: { fontWeight: '700' } }, counter) : null,
       )
@@ -4924,6 +5859,28 @@ var _PREFS_MAX_RETRIES = 8
         try { alertRegistry.setProviderEnabled(providers[i], on) } catch (_) {}
       }
       try { localStorage.setItem(_MONITOR_TOGGLES[monitor].key, on ? '1' : '0') } catch (_) {}
+      // The context monitor is the MASTER switch for the whole auto-continue
+      // feature. Turning it OFF must stop the runner and retire its indicator
+      // (regression: it kept running and glowing after the monitor was switched
+      // off). Turning it back ON must NOT resurrect auto-continue — its default
+      // on enable is OFF, and it stays parked until the user explicitly re-arms
+      // (the same contract as the quick switch's manual off). Both directions
+      // therefore perform a silent manual disarm: stop any pending emission,
+      // drop the session's armed record and persisted choice, and publish a
+      // stopped view so the resident Ring and the composer send-chip vanish
+      // immediately. While the monitor stays OFF the master gates in
+      // _syncAutoContinueDomIndicator / SendAutoContinueIndicator also keep
+      // both from being repainted by a later live publish.
+      if (monitor === 'context') {
+        var _mon = _activeTokenSource
+        if (_mon && typeof _mon.disarmAutoContinue === 'function') {
+          try { _mon.disarmAutoContinue() } catch (_) {}
+        } else {
+          // No live runner (or its API unavailable): still retire the visuals.
+          _clearAutoContinueDomIndicator()
+          try { _emitAutoContinueView(_autoContinueViewLatest) } catch (_) {}
+        }
+      }
     }
 
     //#endregion ───────────────────────────────────────────────────────────────
@@ -4949,16 +5906,24 @@ var _PREFS_MAX_RETRIES = 8
       async _applyInner(ctx) {
         _prefCtx = ctx
 
-        // 0b. Wire the resident flash-icon indicator into the auto-retry view
-        //     bridge. Every _publishAutoRetryView() → store.notify(view) mirrors
+        // Capture the shell's navigation service for the module-scope
+        // armed-session inventory (rows call `openSession(id)`). Resolved once
+        // here, tolerantly: a host-only or stripped client without the
+        // service simply renders the rows as plain text.
+        try {
+          _workspaceNavigation = ctx && typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : null
+        } catch (_) { _workspaceNavigation = null }
+
+        // 0b. Wire the resident flash-icon indicator into the auto-continue view
+        //     bridge. Every _publishAutoContinueView() → store.notify(view) mirrors
         //     the state onto the <html> root so the cross-plugin stylesheet can
         //     paint the glow; cleared on dispose. (Contract in §6: the overlay /
         //     UI layer owns DOM, the data layer only notifies this object.)
-        _autoRetryStore = { notify: _syncAutoRetryDomIndicator }
+        _autoContinueStore = { notify: _syncAutoContinueDomIndicator }
         // Prime immediately: an already-armed session should light the icon
         // before the first fresh publish rolls in.
-        if (_activeTokenSource && typeof _activeTokenSource.getAutoRetryView === 'function') {
-          try { _syncAutoRetryDomIndicator(_activeTokenSource.getAutoRetryView()) } catch (_) {}
+        if (_activeTokenSource && typeof _activeTokenSource.getAutoContinueView === 'function') {
+          try { _syncAutoContinueDomIndicator(_activeTokenSource.getAutoContinueView()) } catch (_) {}
         }
         // Watch dsh-flash for trigger-button rebuilds (position switches
         // unmount + remount the button, dropping our stamped badge & chip);
@@ -5037,20 +6002,20 @@ var _PREFS_MAX_RETRIES = 8
           //     one-click "turn off / re-arm auto-continue" entry the user asked
           //     for. It mirrors the monitor switch's registerSwitch contract.
           //     Semantics are a ONE-TIME disarm (no persistent off pref): the
-          //     runner's disarmAutoRetry drops the session's armed record, and
-          //     re-arming simply calls armAutoRetry again.
+          //     runner's disarmAutoContinue drops the session's armed record, and
+          //     re-arming simply calls armAutoContinue again.
           ctx.effect(function () {
             // Let the token source nudge this switch when a session bind
             // (or un-bind) transition happens, so it appears/disappears the
             // moment binding settles instead of waiting on the next unrelated
             // panel action.
-            _notifyAutoRetryQuick = function () {
+            _notifyAutoContinueQuick = function () {
               try { registry.notifyChange(RUNNER_QUICK_KEY) } catch (_) {}
               try { alertRegistry.notify() } catch (_) {}
             }
             var dispose = registry.registerSwitch({
               id: RUNNER_QUICK_KEY,
-              label: L('autoRetryQuickLabel'),
+              label: L('autoContinueQuickLabel'),
               // 'scroll' is in dsh-flash's monochrome glyph set (_ICON_PATHS in
               // its client): it reads as "keep going / continue", matching
               // auto-continue, and is visually distinct from the context
@@ -5093,12 +6058,12 @@ var _PREFS_MAX_RETRIES = 8
                 if (!src) return
                 try {
                   if (v) {
-                    if (typeof src.armAutoRetry === 'function') src.armAutoRetry()
-                  } else if (typeof src.disarmAutoRetry === 'function') {
-                    // Manual off → disarmAutoRetry('manual'). It disarms the
+                    if (typeof src.armAutoContinue === 'function') src.armAutoContinue()
+                  } else if (typeof src.disarmAutoContinue === 'function') {
+                    // Manual off → disarmAutoContinue('manual'). It disarms the
                     // guard but does NOT toast: the stop was user-initiated, so
-                    // no informational alert is needed (see AUTO_RETRY_EXIT_REASONS).
-                    src.disarmAutoRetry()
+                    // no informational alert is needed (see AUTO_CONTINUE_EXIT_REASONS).
+                    src.disarmAutoContinue()
                   }
                 } catch (_) {}
                 registry.notifyChange(RUNNER_QUICK_KEY)
@@ -5106,7 +6071,7 @@ var _PREFS_MAX_RETRIES = 8
               },
             })
             return function () {
-              _notifyAutoRetryQuick = null
+              _notifyAutoContinueQuick = null
               try { dispose() } catch (_) {}
             }
           }, 'dsh-flash-ctx-mon: auto-continue quick switch')
@@ -5160,7 +6125,7 @@ var _PREFS_MAX_RETRIES = 8
         //     `conversation.input.right`, the host slot that sits immediately
         //     before the submit action. Same session-scoped contract as the
         //     header chip: the slot framework hands the component the id of the
-        //     session the composer belongs to, and SendAutoRetryIndicator gates
+        //     session the composer belongs to, and SendAutoContinueIndicator gates
         //     on `sessionId === view.sessionId`, so the main composer never
         //     shows a subagent's auto-continue state and vice versa. It appears
         //     only while auto-continue is active (armed / scheduled / paused).
@@ -5171,7 +6136,7 @@ var _PREFS_MAX_RETRIES = 8
                 name: 'conversation.input.right',
                 id: 'dsh-flash-ctx-mon-send-ind',
                 order: 20,
-              }, SendAutoRetryIndicator)
+              }, SendAutoContinueIndicator)
             })
           }, 'dsh-flash-ctx-mon: composer send auto-continue indicator')
         })
@@ -5208,12 +6173,12 @@ var _PREFS_MAX_RETRIES = 8
 
       dispose() {
         closeMonitorConfig()
-        _clearAutoRetryDomIndicator()
-        _autoRetryStore = null
+        _clearAutoContinueDomIndicator()
+        _autoContinueStore = null
         // Drop the composer send-indicator pub/sub so no mounted component
         // keeps a stale subscription and the channel stops growing.
-        _autoRetryViewListeners.clear()
-        _autoRetryViewLatest = null
+        _autoContinueViewListeners.clear()
+        _autoContinueViewLatest = null
         _clearUnsettledDomIndicator()
         _unsettledStore = null
         _stopTriggerRepaintObserver()
@@ -5222,4 +6187,3 @@ var _PREFS_MAX_RETRIES = 8
     return client
   },
 })
-

@@ -77,8 +77,8 @@ to their defaults on every restart — the browser is what remembers your choice
 
 Below it sits the **Auto-continue** row (`dsh-flash-ctx-mon:auto-continue`, monochrome `scroll`
 glyph, directly under the 弹窗通知 / Toast switch) as a per-session on/off switch: **on** arms
-auto-continue for the current session (`armAutoRetry()`), **off** stops it
-(`disarmAutoRetry()`). It is shown whenever the **System Alerts** master toggle is ON — turning
+auto-continue for the current session (`armAutoContinue()`), **off** stops it
+(`disarmAutoContinue()`). It is shown whenever the **System Alerts** master toggle is ON — turning
 that master off stands this row down, exactly like the Context row, and re-enabling it brings the
 row back. It is **not** gated on "only while auto-continue is running", so you can reach it even
 when the guard is stopped; the toggle's selected state live-reflects the current session's
@@ -100,7 +100,7 @@ one, and `_switchIcon` would render its literal text, so we use a supported name
 | Context Poll Min Interval `ctxPollMin` | 1000–10000 ms | 500 | 2000 |
 
 The panel exposes the config sliders (context thresholds, poll intervals, fallback window
-size), the auto-retry tuning section, and a collapsible preview of the alert messages. At
+size), the auto-continue tuning section, and a collapsible preview of the alert messages. At
 runtime the monitor also surfaces a persistent **context-window mismatch** warning alert
 whenever the live request/context window differs from the model's configured window in
 llm-pi-ai.
@@ -186,9 +186,9 @@ When, in an **unarmed** session, you send a **bare continue word** (`继续` / `
 directly** — there is no confirmation dialog: you typing the continue word *is* the explicit
 opt-in, and the resident indicator reflects the now-armed state right away.
 
-Once armed, whenever a turn ends by a **retryable** criterion (after the `autoRetryGraceMs`
-grace, then spaced by `autoRetryCooldownMs` with exponential backoff) the guard re-emits a
-"continue" automatically, at most `autoRetryMaxConsecutive` times. "Retryable" is an **OR of
+Once armed, whenever a turn ends by a **retryable** criterion (after the `autoContinueGraceMs`
+grace, then spaced by `autoContinueCooldownMs` with exponential backoff) the guard re-emits a
+"continue" automatically, at most `autoContinueMaxConsecutive` times. "Retryable" is an **OR of
 criteria** — either fires: ① the `turn/end` reason is `error` / `interrupted` / `max-tokens`;
 ② the turn's final assistant output **starts with "让我 / 让我来 / let me"** (prefix match,
 leading whitespace and case ignored) yet nothing followed it — in many coding/execution tasks
@@ -236,17 +236,17 @@ It is **fully turned off** when:
 
 It **pauses (but stays conceptually armed)** when:
 
-3. **The consecutive budget is exhausted** — after `autoRetryMaxConsecutive` (default 4)
+3. **The consecutive budget is exhausted** — after `autoContinueMaxConsecutive` (default 4)
    continues still did not finish, it freezes in the `paused` state (solid red ring) waiting
    for you. It stays parked **until you explicitly opt back in**: flipping the quick-panel
    "Auto-continue" switch ON, or clicking the small **↻ chip pinned to the icon's bottom-right
    corner** (visible only while paused), or sending a bare continue word again, **re-opens** it —
-   the budget is re-seeded to a fresh `autoRetryMaxConsecutive` and the ring turns back to the
+   the budget is re-seeded to a fresh `autoContinueMaxConsecutive` and the ring turns back to the
    armed "waiting" state. A parked session is never re-opened on its own; only your choice
    to start it again does. A human steering message resumes it from `paused` without closing
    the guard (and without consuming budget).
 
-Note: while armed but inside the **cooldown window** (`autoRetryCooldownMs`) or **already
+Note: while armed but inside the **cooldown window** (`autoContinueCooldownMs`) or **already
 scheduled** (counting down grace/backoff), the guard simply stays armed and idle — that is
 not a turn-off.
 
@@ -269,12 +269,12 @@ exhaustion** (→ `paused`, parked waiting for you) and a **host-rejected auto-c
 | `ctxThresholdError` | 95 | % — must exceed the warning threshold |
 | `ctxPollBase` | 20000 | ms, the low-usage ceiling |
 | `ctxPollMin` | 2000 | ms, the floor |
-| `autoRetryGraceMs` | 5000 | how long after an abnormal turn/end to wait before auto-sending "continue" (suggest 3–8 s) |
-| `autoRetryCooldownMs` | 20000 | minimum spacing between two auto-continues in the same session (cap); prevents burning tokens |
-| `autoRetryMaxConsecutive` | 4 | pause and wait for the user once this many consecutive auto-continues still did not finish |
-| `autoRetryMaxBackoffMs` | 300000 | ceiling of the exponential backoff: the more it fails, the longer the gap — but never more than this |
-| `autoRetryContinueText` | `继续` | the text auto-continue sends; used (with the request id) to recognize self-echo — keep the default |
-| `autoRetryEchoWindowMs` | 30000 | messages of the same text received within this window after a "continue" are treated as self-echo, not user input |
+| `autoContinueGraceMs` | 5000 | how long after an abnormal turn/end to wait before auto-sending "continue" (suggest 3–8 s) |
+| `autoContinueCooldownMs` | 20000 | minimum spacing between two auto-continues in the same session (cap); prevents burning tokens |
+| `autoContinueMaxConsecutive` | 4 | pause and wait for the user once this many consecutive auto-continues still did not finish |
+| `autoContinueMaxBackoffMs` | 300000 | ceiling of the exponential backoff: the more it fails, the longer the gap — but never more than this |
+| `autoContinueText` | `继续` | the text auto-continue sends; used (with the request id) to recognize self-echo — keep the default |
+| `autoContinueEchoWindowMs` | 30000 | messages of the same text received within this window after a "continue" are treated as self-echo, not user input |
 
 ## Dependencies
 

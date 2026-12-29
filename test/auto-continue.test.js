@@ -1,4 +1,4 @@
-// test/auto-retry.test.js — unit tests for the pure auto-retry primitives.
+// test/auto-continue.test.js — unit tests for the pure auto-continue primitives.
 import { describe, it, expect } from 'vitest'
 import {
   RETRYABLE_END_REASONS,
@@ -9,6 +9,7 @@ import {
   makeDisarmedState,
   armState,
   shouldAutoContinue,
+  allowsPostEndEmit,
   consumeContinuation,
   isSelfEcho,
   isHandoffStub,
@@ -16,9 +17,10 @@ import {
   retryAttemptKey,
   requestIdForAttempt,
   isPersistenceArmed,
-  applyAutoRetryPref,
-  AUTORETRY_SESSION_KEY,
-} from '../src-client/auto-retry.js'
+  armedSessionIds,
+  applyAutoContinuePref,
+  AUTOCONTINUE_SESSION_KEY,
+} from '../src-client/auto-continue.js'
 
 describe('isRetryableEnd', () => {
   it('accepts error, interrupted and max-tokens reasons', () => {
@@ -323,11 +325,11 @@ describe('textHasQuestionMark', () => {
   })
 })
 
-describe('per-session persistence (isPersistenceArmed / AUTORETRY_SESSION_KEY)', () => {
+describe('per-session persistence (isPersistenceArmed / AUTOCONTINUE_SESSION_KEY)', () => {
   it('exposes a namespaced localStorage key consistent with other ctx-mon toggles', () => {
     // Same storage namespace as the main context monitor, distinct key.
-    expect(AUTORETRY_SESSION_KEY.startsWith('dsh-flash-ctx-mon:')).toBe(true)
-    expect(AUTORETRY_SESSION_KEY).toBe('dsh-flash-ctx-mon:autoretry-sessions')
+    expect(AUTOCONTINUE_SESSION_KEY.startsWith('dsh-flash-ctx-mon:')).toBe(true)
+    expect(AUTOCONTINUE_SESSION_KEY).toBe('dsh-flash-ctx-mon:autocontinue-sessions')
   })
 
   it('re-arms ONLY a session the user last left armed (explicit true)', () => {
@@ -350,30 +352,91 @@ describe('per-session persistence (isPersistenceArmed / AUTORETRY_SESSION_KEY)',
     expect(isPersistenceArmed('garbage', 's')).toBe(false)
   })
 
+  // The inventory surface (settings panel): the runner is single-slot, but the
+  // persisted map keeps one key per armed session, and those extra keys must be
+  // listable — otherwise "one chip" reads as "only one session armed".
+  it('lists every armed session, current first then by id', () => {
+    const prefs = { 'sess-c': true, 'sess-a': true, 'sess-b': false }
+    expect(armedSessionIds(prefs, 'sess-c')).toEqual(['sess-c', 'sess-a'])
+    expect(armedSessionIds(prefs, 'sess-z')).toEqual(['sess-a', 'sess-c'])
+  })
+
+  it('returns an empty inventory for missing or malformed prefs', () => {
+    expect(armedSessionIds(null, 's')).toEqual([])
+    expect(armedSessionIds(undefined, 's')).toEqual([])
+    expect(armedSessionIds({}, 's')).toEqual([])
+    expect(armedSessionIds('garbage', 's')).toEqual([])
+    // Strict-boolean entries only, same rule as isPersistenceArmed.
+    expect(armedSessionIds({ s: 'true' }, 's')).toEqual([])
+  })
+
   // Storage hygiene: disarming an archived/closed session must not leave a
   // stale entry behind — a stored `false` is identical to a missing entry, so
   // keeping it would let old sessions accumulate in localStorage forever.
   it('arming stores true for the session (survives switching/reload)', () => {
-    expect(applyAutoRetryPref({}, 'sess-a', true)).toEqual({ 'sess-a': true })
-    const merged = applyAutoRetryPref({ 'sess-old': true }, 'sess-b', true)
+    expect(applyAutoContinuePref({}, 'sess-a', true)).toEqual({ 'sess-a': true })
+    const merged = applyAutoContinuePref({ 'sess-old': true }, 'sess-b', true)
     expect(merged).toEqual({ 'sess-old': true, 'sess-b': true })
   })
 
   it('disarming DROPS the key rather than storing false', () => {
-    expect(applyAutoRetryPref({ 'sess-a': true }, 'sess-a', false)).toBe(null)
-    const kept = applyAutoRetryPref({ 'sess-a': true, 'sess-b': true }, 'sess-b', false)
+    expect(applyAutoContinuePref({ 'sess-a': true }, 'sess-a', false)).toBe(null)
+    const kept = applyAutoContinuePref({ 'sess-a': true, 'sess-b': true }, 'sess-b', false)
     expect(kept).toEqual({ 'sess-a': true })
   })
 
   it('disarming a session with no stored entry is a no-op', () => {
-    expect(applyAutoRetryPref(null, 'unknown', false)).toBe(null)
-    expect(applyAutoRetryPref({}, 'unknown', false)).toBe(null)
+    expect(applyAutoContinuePref(null, 'unknown', false)).toBe(null)
+    expect(applyAutoContinuePref({}, 'unknown', false)).toBe(null)
   })
 
   it('a returned null means the caller must clear the localStorage key', () => {
     // null (no remaining entries) is the signal to removeItem; a non-null map
     // is the signal to setItem — never an empty object lingering in storage.
-    expect(applyAutoRetryPref({ 'only': true }, 'only', false)).toBe(null)
-    expect(applyAutoRetryPref(null, 'x', true)).toEqual({ 'x': true })
+    expect(applyAutoContinuePref({ 'only': true }, 'only', false)).toBe(null)
+    expect(applyAutoContinuePref(null, 'x', true)).toEqual({ 'x': true })
+  })
+})
+
+describe('allowsPostEndEmit (post-turn/end guard evidence)', () => {
+  const scheduled = (extra) => Object.assign({
+    armed: true,
+    paused: false,
+    pending: true,
+    postEndAtMs: 1000,
+  }, extra)
+
+  it('allows a scheduled emission inside the window after a live turn/end', () => {
+    // The whole point: the host has already cleared `running`, the emission is
+    // legitimate, and the record itself is the proof.
+    expect(allowsPostEndEmit(scheduled(), 6000, 10000)).toBe(true)
+    expect(allowsPostEndEmit(scheduled(), 1000, 10000)).toBe(true)
+  })
+
+  it('rejects a schedule with no turn/end stamp', () => {
+    expect(allowsPostEndEmit(scheduled({ postEndAtMs: undefined }), 6000, 10000)).toBe(false)
+    expect(allowsPostEndEmit(scheduled({ postEndAtMs: null }), 6000, 10000)).toBe(false)
+  })
+
+  it('rejects once the window has elapsed', () => {
+    expect(allowsPostEndEmit(scheduled(), 11001, 10000)).toBe(false)
+  })
+
+  it('rejects a stale stamp from the future (clock skew) instead of trusting it', () => {
+    expect(allowsPostEndEmit(scheduled(), 999, 10000)).toBe(false)
+  })
+
+  it('rejects records that are not live-scheduled', () => {
+    expect(allowsPostEndEmit(null, 6000, 10000)).toBe(false)
+    expect(allowsPostEndEmit(scheduled({ armed: false }), 6000, 10000)).toBe(false)
+    expect(allowsPostEndEmit(scheduled({ paused: true }), 6000, 10000)).toBe(false)
+    expect(allowsPostEndEmit(scheduled({ pending: false }), 6000, 10000)).toBe(false)
+  })
+
+  it('rejects nonsense windows and timestamps', () => {
+    expect(allowsPostEndEmit(scheduled(), 6000, 0)).toBe(false)
+    expect(allowsPostEndEmit(scheduled(), 6000, -1)).toBe(false)
+    expect(allowsPostEndEmit(scheduled(), 6000, NaN)).toBe(false)
+    expect(allowsPostEndEmit(scheduled(), NaN, 10000)).toBe(false)
   })
 })

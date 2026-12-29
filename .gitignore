@@ -8,3 +8,6 @@ node_modules/
 
 # Mnemon managed memory (local projection/cache; not part of the plugin source).
 .mnemon/
+
+# Local workflow/debug archive artifacts (not part of the plugin source).
+.archify/

@@ -9,7 +9,7 @@
 > 依据源码（本次通读核实到的准确行号）：
 > - [src-client/factory-body.js](src-client/factory-body.js)（4259 行通读；浮层相关 region 集中于 L865-2672：
 >   SessionEventTokenSource → SessionSkillTracker → AlertProvider → ErrorBoundary → Styles，组件与宿主逻辑见 §4、§6）
-> - [src-client/auto-retry.js](src-client/auto-retry.js)（166 行纯模块，自动继续判定原语）
+> - [src-client/auto-continue.js](src-client/auto-continue.js)（259 行纯模块，自动继续判定原语）
 > - [src-client/tokens.js](src-client/tokens.js)（令牌/窗口推定原语，纯模块）
 > - 设计文档：[docs/auto-retry-integration-design.zh-CN.md](docs/auto-retry-integration-design.zh-CN.md)
 
@@ -140,7 +140,7 @@ autoRetryEl → alertPreviewEl → ctxLiveDataEl`。
 - 状态按 sessionId 隔离；overlay 经 `_activeTokenSource` 暴露的方法驱动 guard；
 - **bridge**：`_autoRetryStore`（UI 层创建，`null` 时 no-op）→ `notify(view)` 把快照推给浮层组件，避免与
   token-source 初始化竞态（`_publishAutoRetryView` L1194-1198）。
-- 业务原语全部来自 `src-client/auto-retry.js`：`isRetryableEnd` / `backoffDelayMs` / `inCooldown` /
+- 业务原语全部来自 `src-client/auto-continue.js`：`isRetryableEnd` / `backoffDelayMs` / `inCooldown` /
   `shouldAutoContinue` / `consumeContinuation` / `isSelfEcho` / `retryAttemptKey` /
   `requestIdForAttempt`。核心判定：`backoffDelayMs = min(graceMs*2^level, maxBackoffMs)`（level 上限 20）。
 
@@ -197,11 +197,11 @@ autoRetryEl → alertPreviewEl → ctxLiveDataEl`。
 
 ## 6. 跨文件复用清单（新增浮层组件须遵守）
 
-新增跨文件浮层组件（例如从 `auto-retry.js` 导出组件、或在独立文件中实现新弹窗）时：
+新增跨文件浮层组件（例如从 `auto-continue.js` 导出组件、或在独立文件中实现新弹窗）时：
 
 1. **不要** `import` R/E/S（它们不在模块级导出，L2318-2330 仅存在于闭包内）。
-2. 由入口（factory-body.js）把 R/E/S 与 `_activeTokenSource`/`_autoRetryStore` 等作为**参数**传进来。
-3. 复用 §4 的公开方法形状驱动：guard 状态经 `getAutoRetryView()` 读、经 `armAutoRetry/disarmAutoRetry` 写。
+2. 由入口（factory-body.js）把 R/E/S 与 `_activeTokenSource`/`_autoContinueStore` 等作为**参数**传进来。
+3. 复用 §4 的公开方法形状驱动：guard 状态经 `getAutoContinueView()` 读、经 `armAutoContinue/disarmAutoContinue` 写。
 4. 浮层外观：用 §2 的 `R`/`E`/`S` 常量，避免新起色板；Modal 结构复用 §2.1 形状与区块顺序。
 5. 渲染、错误边界、`ReactDOMClient` 挂载，遵循 §2.2 契约。
 
@@ -212,8 +212,8 @@ autoRetryEl → alertPreviewEl → ctxLiveDataEl`。
 
 ## 7. 测试与验证状态
 
-- 现有测试：`npm test` **62/62 通过**（`test/auto-retry.test.js` 24 例、ctx-window 15、tokens 12、skill-detect 11 等）。
+- 现有测试：`npm test` 通过（`test/auto-continue.test.js` 44 例、ctx-window 15、tokens 12、skill-detect 11 等）。
 - `node scripts/build-client.mjs` 确定性重建 `lib/client.js` exit 0；`npx tsc --noEmit` exit 0。
 - 本交付物为只读文档，未改动实现，故无需新增运行测试；相关断言已在上述测试中覆盖。
 
-*(本文件为通读交付物，供 overlay/auto-retry 后续开发复用。)*
+*(本文件为通读交付物，供 overlay/auto-continue 后续开发复用。)*

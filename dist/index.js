@@ -92,17 +92,17 @@ const DEFAULT_CTX_POLL_MIN = 2000;
 // ── Auto-continue (context-limit self-rescue) tunables ────────────────
 // Auto-continue is invoked only for the CURRENT session, never a background one.
 /** Grace period between a trigger and the first auto-continue (ms). */
-const DEFAULT_AUTO_RETRY_GRACE_MS = 5000;
+const DEFAULT_AUTO_CONTINUE_GRACE_MS = 5000;
 /** Minimum interval between two auto-continues within the same session (ms). */
-const DEFAULT_AUTO_RETRY_COOLDOWN_MS = 20000;
+const DEFAULT_AUTO_CONTINUE_COOLDOWN_MS = 20000;
 /** Max consecutive auto-continues within one session before handing back to the user. */
-const DEFAULT_AUTO_RETRY_MAX_CONSECUTIVE = 4;
+const DEFAULT_AUTO_CONTINUE_MAX_CONSECUTIVE = 4;
 /** Exponential backoff cap for repeated auto-continues (ms). */
-const DEFAULT_AUTO_RETRY_MAX_BACKOFF_MS = 300000;
+const DEFAULT_AUTO_CONTINUE_MAX_BACKOFF_MS = 300000;
 /** The exact prompt text sent to continue a stalled session (must match model output). */
-const DEFAULT_AUTO_RETRY_CONTINUE_TEXT = '继续';
+const DEFAULT_AUTO_CONTINUE_CONTINUE_TEXT = '继续';
 /** Window (ms) in which our own continued echo is recognised and swallowed. */
-const DEFAULT_AUTO_RETRY_ECHO_WINDOW_MS = 30000;
+const DEFAULT_AUTO_CONTINUE_ECHO_WINDOW_MS = 30000;
 export const Config = Schema.object({
     ctxApproxWindow: Schema.number().default(DEFAULT_CTX_APPROX_WINDOW).volatile(),
     ctxThresholdInfo: Schema.number().default(DEFAULT_CTX_THRESHOLD_INFO).volatile(),
@@ -111,12 +111,17 @@ export const Config = Schema.object({
     ctxPollBase: Schema.number().default(DEFAULT_CTX_POLL_BASE).volatile(),
     ctxPollMin: Schema.number().default(DEFAULT_CTX_POLL_MIN).volatile(),
     // Auto-continue tunables — live-read via .get() on the client side.
-    autoRetryGraceMs: Schema.number().default(DEFAULT_AUTO_RETRY_GRACE_MS).volatile(),
-    autoRetryCooldownMs: Schema.number().default(DEFAULT_AUTO_RETRY_COOLDOWN_MS).volatile(),
-    autoRetryMaxConsecutive: Schema.number().default(DEFAULT_AUTO_RETRY_MAX_CONSECUTIVE).volatile(),
-    autoRetryMaxBackoffMs: Schema.number().default(DEFAULT_AUTO_RETRY_MAX_BACKOFF_MS).volatile(),
-    autoRetryContinueText: Schema.string().default(DEFAULT_AUTO_RETRY_CONTINUE_TEXT).volatile(),
-    autoRetryEchoWindowMs: Schema.number().default(DEFAULT_AUTO_RETRY_ECHO_WINDOW_MS).volatile(),
+    autoContinueGraceMs: Schema.number().default(DEFAULT_AUTO_CONTINUE_GRACE_MS).volatile(),
+    autoContinueCooldownMs: Schema.number().default(DEFAULT_AUTO_CONTINUE_COOLDOWN_MS).volatile(),
+    autoContinueMaxConsecutive: Schema.number().default(DEFAULT_AUTO_CONTINUE_MAX_CONSECUTIVE).volatile(),
+    autoContinueMaxBackoffMs: Schema.number().default(DEFAULT_AUTO_CONTINUE_MAX_BACKOFF_MS).volatile(),
+    autoContinueText: Schema.string().default(DEFAULT_AUTO_CONTINUE_CONTINUE_TEXT).volatile(),
+    autoContinueEchoWindowMs: Schema.number().default(DEFAULT_AUTO_CONTINUE_ECHO_WINDOW_MS).volatile(),
+    // Resident flash-icon indicator: glow ring / badge / re-arm on the dock icon.
+    // Split from the composer send-chip indicator so the two surfaces are
+    // independently toggleable (default ON for the ring, OFF for the send chip).
+    autoContinueIndicatorRing: Schema.boolean().default(true).volatile(),
+    autoContinueIndicatorSend: Schema.boolean().default(false).volatile(),
     // Optional route override for the log-only LLM turn-ending judge. Empty
     // string = unset; we then fall back to the closing agent's own provider/model.
     judgeProvider: Schema.string().default(''),

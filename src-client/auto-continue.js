@@ -1,8 +1,8 @@
-// src-client/auto-retry.js — pure auto-retry / auto-continue decision primitives.
+// src-client/auto-continue.js — pure auto-continue / auto-continue decision primitives.
 //
 // This module is deliberately STATELESS and PURE (data + guards only), the same
 // shape as src-client/tokens.js. No timers, no session access, no DOM: the
-// AutoRetryRunner lives inline in factory-body.js (§6 of the auto-retry design)
+// AutoContinueRunner lives inline in factory-body.js (§6 of the auto-continue design)
 // and composes these helpers against the current session binding. Keeping the
 // decision logic here makes it directly unit-testable with Vitest.
 
@@ -102,6 +102,27 @@ export function shouldAutoContinue(state, nowMs) {
   if (!(state.remaining > 0)) return false
   if (inCooldown(state.cooldownUntil, nowMs)) return false
   return true
+}
+
+/**
+ * allowsPostEndEmit — the post-turn/end evidence gate (§9.4 fallback shape).
+ *
+ * The runner schedules an emission only from a LIVE retryable `turn/end`, and
+ * that same event is what flips the host `running` bit to false. A guard that
+ * demands `running === true` at emission time can therefore never pass, which
+ * silently swallowed every scheduled continue (no disarm, no budget spend). This
+ * helper accepts the scheduler's own record as evidence instead: the record
+ * must still be a live scheduled one (`armed && !paused && pending`) and the
+ * turn/end it was scheduled from must be no older than `windowMs`.
+ */
+export function allowsPostEndEmit(record, nowMs, windowMs) {
+  if (!record || !record.armed || record.paused || !record.pending) return false
+  var stampedAt = record.postEndAtMs
+  if (typeof stampedAt !== 'number') return false
+  if (typeof nowMs !== 'number' || typeof windowMs !== 'number') return false
+  if (!(windowMs > 0)) return false
+  var age = nowMs - stampedAt
+  return age >= 0 && age <= windowMs
 }
 
 /**
@@ -228,7 +249,7 @@ export function requestIdForAttempt(cache, attemptKey, mint) {
  * (missing entry). A session with no stored entry falls back to the default
  * (not armed), preserving the pre-existing behaviour.
  */
-export var AUTORETRY_SESSION_KEY = 'dsh-flash-ctx-mon:autoretry-sessions'
+export var AUTOCONTINUE_SESSION_KEY = 'dsh-flash-ctx-mon:autocontinue-sessions'
 
 /**
  * isPersistenceArmed — should a session be re-armed on bind? True only when
@@ -240,7 +261,33 @@ export function isPersistenceArmed(prefs, sessionId) {
 }
 
 /**
- * applyAutoRetryPref — immutable update of the persisted per-session map.
+ * armedSessionIds — every session id the persisted map still records as armed,
+ * with `currentId` pinned first (when armed) and the rest in ascending id
+ * order, so a settings-panel list renders stably across re-renders.
+ *
+ * The runner is single-slot (one bound session, one record, one timer), but the
+ * persisted map keeps one key per session the user ever armed. This is the
+ * inventory; it deliberately belongs to a cross-session surface, not to the
+ * composer chip, which reports one session's state.
+ */
+export function armedSessionIds(prefs, currentId) {
+  var ids = []
+  if (!prefs || typeof prefs !== 'object') return ids
+  for (var key in prefs) {
+    if (!Object.prototype.hasOwnProperty.call(prefs, key)) continue
+    if (isPersistenceArmed(prefs, key)) ids.push(key)
+  }
+  ids.sort(function (a, b) {
+    var aCur = a === currentId
+    var bCur = b === currentId
+    if (aCur !== bCur) return aCur ? -1 : 1
+    return a < b ? -1 : a > b ? 1 : 0
+  })
+  return ids
+}
+
+/**
+ * applyAutoContinuePref — immutable update of the persisted per-session map.
  * Arming writes/stores `true`; disarming DROPS the key (a stored `false` is
  * semantically identical to a missing entry — both mean "don't auto-arm" — so
  * keeping it would only let archived sessions accumulate forever). The caller
@@ -248,7 +295,7 @@ export function isPersistenceArmed(prefs, sessionId) {
  * no orphan entry is ever left behind. Returns the input prefs mutated only
  * via a shallow copy, or null when the map has no remaining entries.
  */
-export function applyAutoRetryPref(prefs, sessionId, armed) {
+export function applyAutoContinuePref(prefs, sessionId, armed) {
   var next = Object.assign({}, prefs || {})
   if (armed) {
     next[sessionId] = true

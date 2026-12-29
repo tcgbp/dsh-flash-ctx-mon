@@ -1,5 +1,50 @@
 # 进度日志
 
+## 会话：把「本会话使用的技能」详情内容搬进「使用了技能」告警的详情页
+
+### 需求与用户确认
+- 用户需求：「在使用了技能 告警详情页中 显示 本会话使用的技能中展示的技能相关信息」。
+- 经 ask_user_question 确认两点：
+  - behavior = **把技能详情内容移到告警的详情页**；
+  - scope = **沿用现有详情弹窗全部字段**（via 模型/用户 ×count、总次数、首次/最近时间、目录描述、SKILL.md 路径、在侧栏打开）。
+- **宿主契约（决定性约束）**：宿主 `dsh-flash/lib/client.js` 的告警详情弹窗 `_showAlertDetail`（L5133-5292）
+  是**纯 DOM 构建**，只渲染 `icon` + `title` + `message`（`_resolveAlertText` → `msgDiv.textContent`，单个 div）+ 严重度 + 时间戳 + provider 源链接 + 删除按钮；
+  不注入插件 React，也不读取插件的 `actions`/`action` 字段（dropdown/toast 也不读）。因此「搬进详情页」只能以
+  `message`/`title` 的**纯文本**承载 —— 好在 `alertDetailMessage` 样式是 `white-space: pre-wrap`
+  （L1968），`\n` 会渲染为真实换行，可组成整洁的多行文本块。
+
+### 实现（src-client/factory-body.js）
+- `frMilli(ms)`：时间格式化（与技能区 `fmtTime` 同语义，falsy → '—'）。
+- `skillAlertDetailText(name)`：从 `_skillAlertDetail[name]` 快照组成多行纯文本块 —— 首行技能名，随后
+  「调用方式 模型调用/用户调用 ×N」（`ctxSkillsViaLabel` 起头、`×N` 当 >1）、「次数 N」「首次 …」「最近 …」，
+  再按 `status` 给目录描述（ready → `描述：`/`（目录中没有描述）` + `SKILL.md 路径：`）、loading、failed(+error)。与技能区完全同字段同文案。
+- `trackSkillAlertDetail(sessionId, rec)`：claim 时同步把 tracker 记录（count/via/first/last）写入模块级
+  `_skillAlertDetail[name]`，并启动已被缓存的 `fetchSkillCatalog(_prefCtx, sessionId)`；resolve/reject 在**原位**
+  补 `description`/`path`/`status`（以 `sessionId` 守门，避免陈旧会话的迟到结果覆盖新会话）。message 闭包惰性读取，
+  迟到的目录响应仍能补全已打开的详情页。
+- `poll()` 技能告警：对每个 fresh skill 取 `getSkillsFor(sessionId)` 定位 rec → `trackSkillAlertDetail(...)`；
+  alert 的 `message:() => skillAlertDetailText(name)`（title 保持「使用了技能」，名字进首行，toast 仍两行截断足够信息）。
+  告警 id `ctx-skill-used-{name}` 与「一次一告警」claim 台账设计不变（L3364-3396）。
+- 新增 i18n：`ctxSkillsViaLabel`（调用方式/Via）、`ctxSkillsDesc`（描述：/Description: ）、`ctxSkillsPath`
+  （SKILL.md 路径：/SKILL.md path: ），zh L101/106/107、en L209/214/215。
+- 配置弹窗里常驻的「本会话使用的技能」区**保持不变**（宿主详情页只能纯文本，删除该富视图是退化，故保留）。
+
+### 验证
+- `npm run build`（tsc + build-client.mjs）exit 0，lib/client.js 187.4kb 确定性重建。
+- `npm test`：**98/98 通过**；`node scripts/verify-config-volatile.mjs dist/index.js`：**35/35 通过**。
+- grep 生成物 lib/client.js：skillAlertDetailText / trackSkillAlertDetail / _skillAlertDetail / ctxSkillsPath /
+  ctxSkillsViaLabel / 'SKILL.md 路径' / ctx-skill-used- 共 16 处命中，新符号与新文案均已进产物。
+- GUI 401 鉴权，无法浏览器验证，按既定策略以 build + test + grep 收尾。
+
+### 追加（未提交）：详情页取消「次数 / 首次 / 最近」三行
+- 用户在 GUI 查看「使用了技能」告警详情后认为次数/首次/最近信息量不足以占用三行，要求**从详情页纯文本块中去掉这三行**（via/描述/SKILL.md 路径保留；「本会话使用的技能」区原样保留其 count/首次/最近）。
+- [x] `src-client/factory-body.js` `skillAlertDetailText`：删除 `ctxSkillsCount` / `ctxSkillsFirst` / `ctxSkillsLast` 三行 push；同步删除已无引用的 `frMilli`（避免死代码）；更新块注释（Count / first / last not shown）。
+- [x] `node scripts/build-client.mjs` 重建 `lib/client.js`（190.0kb）：bundle `skillAlertDetailText` 仅含 via/desc/path（L3607-3611），无 count/first/last 调用；`ctxSkillsCount/First/Last` 键与站点级 session-skills 区（L4129、L4135）保留不变。
+- [x] `npm run typecheck` exit 0；`npx vitest run --pool=threads` **98/98**；`node --check` lib/src 均 exit 0。
+- ⚠️ GUI 401 无法浏览器级验证（已实测 3080 返回 401 + 「reopen the URL printed by dsh web」），沿用 build + typecheck + test + grep 收尾。
+
+---
+
 ## 会话：正常收尾恢复旧守卫（settled 解除已武装会话的自动继续）+ 名字化退出告警
 
 ### 需求与决策（Option 2）
@@ -410,3 +455,77 @@
 |------|---------|
 | `_isTriggerMutation` 初版检测 `m.target`，chip 增删（target=trigger host）误判重建 | 改为只查 added/removed 是否含 trigger 根 |
 | `requestAnimationFrame` 无 guard，受限环境卡 pending | 加 `typeof requestAnimationFrame === 'function'` guard |
+
+---
+
+## 会话：2026-11-20（「本轮对话判定」按计数重置门控）
+
+### 请求
+> "本轮对话判定 弹窗信息 只有当自动继续计数被判定需要重置时才展示"
+
+**释义（已选定）**：「计数被判定需要重置」＝本回合结束逻辑真正**终态改动**了自动继续连续计数：
+(a) 可重试结束从 idle 全新再武装（预算重新播种），或 (b) 正常收尾把整轮运行 stand down（计数归零）。
+问答式收尾与运行中途的一般继续不触碰计数 → 抑制弹窗。
+
+### 实现（src 与 lib 双写）
+- [x] `src-client/factory-body.js` `_handleTurnEnd` 改为返回 **boolean reset 标志**：
+  - 可重试分支记 `before`/`beforeArmed`，仅当 `!beforeArmed`（从 idle 全新播种）置 `reset=true`，随后照旧落入公共门控 —— 保留了原始 fall-through（fresh-arm 若同时 mustWaitForAnswer 只跳过本次发射、附带 reset 标志；修复了首版错误地强制 `_scheduleAutoContinueEmit()` 的回归）。
+  - 正常收尾分支：`prearmed && armed && !paused` → `_disarmAutoContinue('settled', true)`（静默）并 `return true`（归零=重置）；否则 `_publishAutoContinueView(); return false`（守卫从未武装则无计数可重置 → 静默）。
+  - 问答/预算耗尽/命中预算门控/异常 → `return false`（不动计数器）。
+- [x] 调用方（verdict writer L2296）现在 `var verdictReset = _handleTurnEnd(reason)`，仅当 `verdictReset` 才 `_classifyTurnEnd` 并排队 `_turnVerdictPending`。发射器 once-only / replay-silent 语义（`_turnVerdictPending` 冷却、`if(!rec||rec.replay)`）与 `_classifyTurnEnd` 返回值均未改动。
+
+### 验证
+- [x] `npm run build`（tsc + build-client）exit 0，lib/client.js 184.5kb 重建并含 `verdictReset` 门控（L1489/L1788）。
+- [x] `npm test`（vitest run）：**98/98** 通过。
+- [x] `node scripts/verify-config-volatile.mjs dist/index.js`：**35/35** 通过。
+- ⚠️ GUI 已被 401 认证门禁永久阻断，无法浏览器级验证；本次改动纯 client，语法 + 全量测试为最强自动验证。
+
+### 提交
+- [x] `36ca282` "context-mon: gate 本轮对话判定 toast on auto-continue counter reset"（lib/client.js + src-client/factory-body.js，96 增/48 删）。
+
+### 同步文档
+- [x] CHANGELOG.md Unreleased 新增本条目。
+- [x]（README / docs design 是否需要？）── 门控属行为细节，CHANGELOG 已记录；若需可补 design §5。
+
+---
+
+## 会话：检测到用户发裸「继续」词并开启自动继续后，弹一条 info 告警
+
+### 需求
+- 用户原话：「检测到用户发 继续 从而为会话开启自动继续之后弹出一个告警信息吧 展示检测到的用户输入和开启后的状态 如预算信息」。
+- 即：当用户在会话中发送裸「继续」词（`继续` / continue / cont / resume / res，或配置的 `autoContinueText` 全消息命中）使该会话**从未武装状态**开启自动继续后，
+  弹出**一条** info toast，展示：检测到的用户输入（匹配到裸词的整条消息文本）+ 开启后的状态（预算 maxConsecutive / remaining 等）。
+
+### 实现（src-client/factory-body.js）
+- 新增模块级 `_autoContinueArmedPending`（声明区，置于 `_autoContinueExitedPending` 旁），
+  作为「已开启」告警的 data-layer → provider 待发通道，语义与 `_autoContinueExitedPending` 完全镜像（claim 一次置 null，只发一次）。
+- **writer**：`_autoArmOnContinue`（用户消息 handler 判 `!rec.armed` 后、裸词命中、`_armAutoContinue(true)` 之后）──
+  仅当 `opened.armed` 为真（确实成功开启）才写 pending：
+  `{ sessionId, text(检测到的整条消息), at, workspace(_pathBase(_sessionWorkspace)), sessionName(_sessionDisplayTitle),
+     maxConsecutive, remaining, paused, scheduled }`。定位字符串在数据层浅作用域（可安全引用顶层 helper）预解析后才压入。
+- **reader**：`poll()` 新增「Auto-continue opened by continue word」消费块（插在 "Session exited auto-continue" 块之后、turn-verdict 块之前）：
+  按 `armedPending.sessionId === tokenSource.getSessionId()` 匹配当前会话 → 命中置 null → `alerts.push` 一条 `severity:'info'` toast
+  （id `ctx-auto-continue-armed-{at}` 保唯一，icon 🔁）。message 闭包只捕 poll 内预解析好的局部 plain string
+  （`armedPending`、`armedLoc`）与 `t()`，**不引用顶层 helper**，规避 esbuild 跨 scope 重命名的 `_pathBase is not defined` 崩溃
+  （`autoContinueExitedLocate(...)` 的调用在进入闭包前就解析为 `armedLoc` 局部变量）。
+- 新增 i18n：zh `alertAutoContinueArmed`『已开启自动继续』、`autoContinueArmedInput`『检测到输入“{value}”，已为本会话开启自动继续』、
+  `autoContinueArmedBudget`『（预算 {remaining}/{max}）』；en 同三键（'Auto-continue turned on' / 'Detected input "{value}" …' / ' (budget {remaining}/{max})'）。
+- **不引入冷却**：开启是用户显式裸词动作、每次完整消息间隔足够长，借用 exited 的 60s 冷却反而会吞掉用户预期中的开启反馈。
+
+### 触发语义（不触碰既有 disarm 路径）
+- 仅「裸词开启」触发；已 armed 的会话 `_autoArmOnContinue` 提前 return，不会重复吐 toast。
+- 退出/收尾/预算门控等所有 disarm 逻辑原样不动；exited 告警通道独立于新通道。
+
+### 验证
+- [x] `npm run typecheck` exit 0。
+- [x] `node scripts/build-client.mjs` exit 0，lib/client.js 192.9kb 重建；bundle 已含 `ctx-auto-continue-armed-`、`alertAutoContinueArmed`、`autoContinueArmedInput`、`autoContinueArmedBudget`（grep 7 处命中）。
+- [x] profile `web` 的 `node_modules/dsh-flash-ctx-mon` 为 Junction → 当前 checkout，GUI 刷新即加载新 bundle。
+- ⚠️ GUI 3080 被 401 认证门禁阻断，无法浏览器级交互实测；沿用 typecheck + build + grep 收尾。
+
+### 追加（未提交）：预算展示改为单值「{max} 次」
+- 用户在 GUI 实测确认 toast 弹出正确（显示「(预算 4/4)」）。随后指出：刚开启的新会话 remaining 与 max 必然相等，「4/4」分数冗余。
+- [x] `autoContinueArmedBudget` 文案由「（预算 {remaining}/{max}）」→「（预算 {max} 次）」、en 由 '(budget {remaining}/{max})' → '(budget {max})'；
+  `poll()` 消费块 message 闭包去掉 `{remaining}` 的 `.replace`（保留 writer 数据结构字段，仅 UI 不展示）。
+- [x] `pnpm run typecheck` exit 0；`node scripts/build-client.mjs` 重建 192.8kb；grep 确认 bundle 仅含 `{max}` 替换（L2767），无 `{remaining}` 残留。
+- [x] `pnpm test` **98/98** 通过。
+
